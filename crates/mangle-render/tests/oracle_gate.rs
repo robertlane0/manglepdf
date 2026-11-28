@@ -63,7 +63,51 @@ fn in_gate(name: &str) -> bool {
 }
 
 /// Pages below the bar today: (fixture id, 1-based page, why).
-const KNOWN_GAPS: &[(&str, usize, &str)] = &[];
+const KNOWN_GAPS: &[(&str, usize, &str)] = &[
+    (
+        "F17",
+        1,
+        "D39: exact decode, but mutool shifts upscaled bilevel edges a pixel and poppler smooths them",
+    ),
+    ("F17", 2, "D39: as page 1"),
+    ("F17", 3, "D39: as page 1"),
+    ("F17", 4, "D39: as page 1"),
+    (
+        "F17",
+        6,
+        "D40: damaged rows; the oracles disagree with each other (0.80) and the picture is not drawn (D33)",
+    ),
+    (
+        "F17",
+        7,
+        "D34: no JBIG2 decoder (generic regions, arithmetic)",
+    ),
+    ("F17", 8, "D34: no JBIG2 decoder (generic regions, MMR)"),
+    (
+        "F17",
+        9,
+        "D34: no JBIG2 decoder (MMR, every CCITT run length)",
+    ),
+    (
+        "F17",
+        10,
+        "D34: no JBIG2 decoder (symbol dictionary and text region, with globals)",
+    ),
+    ("F18", 1, "D22: no JPEG 2000 decoder (raw codestreams)"),
+    ("F18", 2, "D22: no JPEG 2000 decoder (JP2 files)"),
+    ("F18", 3, "D22: no JPEG 2000 decoder (palette)"),
+    (
+        "F18",
+        4,
+        "D22: no JPEG 2000 decoder (alpha ignored; mutool also applies it, so this page is two defects)",
+    ),
+    (
+        "F18",
+        5,
+        "D22: no JPEG 2000 decoder (/SMaskInData 1; poppler draws garbage for it)",
+    ),
+    ("F18", 6, "D22: no JPEG 2000 decoder (CMYK)"),
+];
 
 fn tool_present(tool: &str, arg: &str) -> bool {
     Command::new(tool).arg(arg).output().is_ok()

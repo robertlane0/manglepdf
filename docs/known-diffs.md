@@ -856,7 +856,7 @@ falling through to `/BaseFont` name substitution ([archive](known-diffs-archive.
 
 ## D34 — JBIG2 is not decoded, so a page that is only a JBIG2 image draws blank
 
-**Status: open.** The renderer reports `a JBIG2 image was found but no decoder exists yet` and draws
+**Status: open (fixtures F17 pages 7-10 now measure it).** The renderer reports `a JBIG2 image was found but no decoder exists yet` and draws
 nothing, and `mangle-cli render` prints that note rather than discarding it. Unlike JPEG 2000
 ([D22](#d22--jpeg-2000-is-not-decoded-and-the-decision-to-leave-it-that-way-was-measured-rather-than-assumed)) no decoder was written and no decision was taken to leave it out: `PLAN.md` lists JBIG2
 in M3 and `FINISH.md` reserves fixture F17 for it, so this is a gap in a planned deliverable and not a
@@ -919,3 +919,60 @@ Measured on a 32 by 32 point page at 36 dpi, the centre of a square filled throu
 The conversions already exist for images (`image::domain_to_rgba`). The fill path would need the
 resource table to carry the family behind a key, as it already does for ICC profiles and tint
 transforms, which is the only reason those two convert.
+
+## D36 — a `/Filter` array was applied last-to-first, so every multi-filter stream failed
+
+**Closed.** `decode_stream` walked the filter list in reverse, on the stated premise that the array
+lists filters "in the order they were applied". It lists them in the order a *reader* applies them
+(ISO 32000-1 7.4.1), so `[/ASCII85Decode /FlateDecode]`, the common chain, asked Flate to inflate
+ASCII text (`reserved block type 3`) and `[/FlateDecode /RunLengthDecode]` asked RunLength to read
+zlib. The unit test that should have caught it built its stream the wrong way round to match. Found
+by fixture F16 (a 4×4 grid of the same picture under sixteen encodings) and F16's 20000 × 20000
+bilevel page, both of which mutool and poppler read correctly. Three tests now pin the order,
+including an image codec after an armour filter.
+
+## D37 — CCITT: positive `/K` was never Group 3 two-dimensional, and wide scans failed on blank lines
+
+**Closed.** Four separate faults, found by F17 and each hidden behind the one before it:
+`ccitt_params` mapped `K < 0` to Group 4 and everything else to one-dimensional, so a `K > 0` stream
+never reached the two-dimensional decoder; that decoder never read the tag bit after each EOL (which
+says whether the next line is coded one- or two-dimensionally); it had a special case, for Group 3
+only, reading a pair of *bare* runs with no mode code when `b1 - a0 <= 3`, which T.4 does not have
+(libtiff, mutool and poppler all decode mode-coded lines, and libtiff decodes F17's two Group 3-2D
+streams to a bitmap identical to the Group 4 one); and `read_run` rejected a run whose make-up codes
+summed past 2560, so a blank line of 4960 pixels (A4 at 600 dpi, `2560 + 2368 + 32`) was "damaged".
+The unit tests that pinned the bare-run syntax and the untagged line format were rewritten to the
+standard's. The libtiff comparison tests were never affected.
+
+## D38 — an image was expanded to full-resolution RGBA and point-sampled
+
+**Closed.** Every device pixel took one sample of an image held at its stored size, so a 600 dpi scan
+shown at 150 dpi drew one pixel in sixteen (about 64 levels from both oracles), and the 64-megapixel
+bound refused a 20000 × 20000 bilevel scan that both oracles draw. Images are now read at the size
+the page shows them: `decode_for` takes the footprint on the device, whole-pixel box factors bring
+the picture down to about that size, rows are converted and averaged as they are read (colour
+weighted by alpha), a bilevel picture is reduced by counting set bits and a grey byte picture by
+summing bytes, and what is left (a ratio under two) is finished by a bilinear read at draw time. The
+bound is now on what is *held* (`MAX_SAMPLE_BYTES`, 256 MiB of packed samples) as well as on what is
+*produced*, so the 20000 × 20000 page costs its 50 MB. A soft mask of another size than its image is
+used by position, as ISO 32000-1 11.6.5.3 says, instead of refused. [D33](known-diffs-archive.md)'s
+earlier byte bound drew the corpus's worst page worse because it drew the image without reducing it;
+on `pdfjs__freeculture.pdf` pages 1-3 this scores 0.969, 0.992 and 0.996 against mutool.
+
+## D39 — F17 pages 1-4: our output is exact and the oracles are not
+
+**Open, accepted.** Pages of an upscaled bilevel picture score 0.93 to 0.95 against the better
+oracle although the decode is identical to every oracle's native decode and our render is the exact
+pixel replication of it (0.00 mean error). `mutool` shifts some edges of an upscaled bilevel image
+by a pixel (98.4% of pixels exact at 2×, errors confined to odd rows) and `pdftoppm` smooths it
+(256 grey levels from a 1-bit picture at 2×, even without `/Interpolate`), so the better oracle
+still disagrees with a correct render about every block edge. The F16 pages, drawn at a scale where
+the oracles agree with each other (0.97), all pass. Decode is certified for these pages by
+comparison with the oracles' native bitmaps, not by SSIM.
+
+## D40 — F17 page 6: damaged CCITT rows, which the oracles disagree about
+
+**Open.** A picture whose decode reported damage is not drawn (D33's policy, measured on the
+corpus). F17 page 6 is a Group 3 stream with three flipped bits in one row. `pdftoppm` resynchronises
+at the next EOL and draws the rest; `mutool` draws roughly the rows before the damage and loses the
+rest. The two score 0.80 against each other, so no policy could match both.
