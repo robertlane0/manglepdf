@@ -903,11 +903,36 @@ fn decode_samples(
 
     let (source, space, width, height) = match terminal {
         Some(b"DCTDecode" | b"DCT") => {
-            let (pixels, jw, jh) = jpeg(&decoded.data, notes)?;
-            let space = Space::Rgb {
-                decode: [0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+            let jpg = jpeg(&decoded.data, notes)?;
+            // The colour space is the dictionary's, read against the components the file
+            // actually carries. `/Decode` is applied once, afterwards, to those components: a
+            // JPEG is not converted to RGB first, which for an Adobe CMYK file would have
+            // undone an inversion that `/Decode` is there to undo.
+            let device = match jpg.components {
+                1 => Space::Gray { decode: [0.0, 1.0] },
+                3 => Space::Rgb {
+                    decode: [0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+                },
+                _ => Space::Cmyk {
+                    decode: [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+                },
             };
-            let (w, h) = (jw, jh);
+            let space = match read_space(dict.get("ColorSpace"), resolve) {
+                Some(s) if s.components() == jpg.components => s,
+                Some(s) => {
+                    notes.push(format!(
+                        "a JPEG image has {} components but its colour space {} has {}; the \
+                         device space for {} was used",
+                        jpg.components,
+                        s.name(),
+                        s.components(),
+                        jpg.components
+                    ));
+                    device
+                }
+                None => device,
+            };
+            let (w, h) = (jpg.width, jpg.height);
             // A JPEG's own header is authoritative: the two disagree often enough that
             // trusting the dictionary produces a torn image rather than a slightly wrong
             // one. The discrepancy is worth saying out loud.
@@ -921,7 +946,7 @@ fn decode_samples(
             }
             (
                 Source::Samples {
-                    data: pixels,
+                    data: jpg.data,
                     range: SampleRange::declared(8),
                 },
                 space,
@@ -1150,32 +1175,101 @@ fn sample_bytes(width: usize, height: usize, components: usize, range: SampleRan
 /// file is a request for that much memory with a header and nothing behind it. The header is
 /// read on its own first, which costs a few hundred bytes of parsing and no pixels, and a
 /// picture above the bound is refused there.
-fn jpeg(data: &[u8], notes: &mut Vec<String>) -> Option<(Vec<u8>, usize, usize)> {
+/// A decoded JPEG: its samples in the components the file stores, after the transform the file
+/// itself asks for and no further.
+///
+/// That is what a PDF's `/ColorSpace` and `/Decode` are written against. A decoder that hands
+/// back RGB has already chosen the colour model, and for an Adobe CMYK file it has also undone
+/// the inversion those files carry, which the PDF undoes again with `/Decode [1 0 1 0 1 0 1 0]`.
+/// Applying both draws the exact negative.
+struct JpegSamples {
+    data: Vec<u8>,
+    width: usize,
+    height: usize,
+    /// 1 (grey), 3 (RGB) or 4 (CMYK).
+    components: usize,
+}
+
+fn jpeg(data: &[u8], notes: &mut Vec<String>) -> Option<JpegSamples> {
     use zune_jpeg::JpegDecoder;
     use zune_jpeg::zune_core::bytestream::ZCursor;
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
 
-    let mut decoder = JpegDecoder::new(ZCursor::new(data));
-    if decoder.decode_headers().is_ok()
-        && let Some(info) = decoder.info()
-    {
-        let (w, h) = (usize::from(info.width), usize::from(info.height));
-        if exceeds_bound(w, h) {
+    // The headers say how the file stores its samples and how big it is, and cost nothing, so
+    // they are asked before anything is allocated.
+    let mut probe = JpegDecoder::new(ZCursor::new(data));
+    if let Err(e) = probe.decode_headers() {
+        notes.push(format!("a JPEG image could not be decoded: {e}"));
+        return None;
+    }
+    let info = probe.info()?;
+    let (w, h) = (usize::from(info.width), usize::from(info.height));
+    if exceeds_bound(w, h) {
+        notes.push(format!(
+            "a JPEG image is {w} by {h} pixels, above the {MAX_IMAGE_PIXELS} this draws, \
+             and was not decoded"
+        ));
+        return None;
+    }
+    // Ask for the components as stored. For a three-component file that is RGB (the decoder
+    // applies the YCbCr transform the file asks for); for CMYK it is the four stored samples
+    // untouched. YCCK has no direct conversion to CMYK in the decoder, so it is asked for as
+    // stored and finished here.
+    let (out, ycck) = match probe.input_colorspace() {
+        Some(ColorSpace::Luma) => (ColorSpace::Luma, false),
+        Some(ColorSpace::YCbCr | ColorSpace::RGB) => (ColorSpace::RGB, false),
+        Some(ColorSpace::CMYK) => (ColorSpace::CMYK, false),
+        Some(ColorSpace::YCCK) => (ColorSpace::YCCK, true),
+        other => {
             notes.push(format!(
-                "a JPEG image is {w} by {h} pixels, above the {MAX_IMAGE_PIXELS} this draws, \
-                 and was not decoded"
+                "a JPEG image has a colour model this does not read ({other:?}) and was not drawn"
             ));
             return None;
         }
-    }
-    let pixels = match decoder.decode() {
+    };
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(out);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
+    let mut pixels = match decoder.decode() {
         Ok(p) => p,
         Err(e) => {
             notes.push(format!("a JPEG image could not be decoded: {e}"));
             return None;
         }
     };
-    let info = decoder.info()?;
-    Some((pixels, usize::from(info.width), usize::from(info.height)))
+    let components = out.num_components();
+    if pixels.len() < w * h * components {
+        notes.push(format!(
+            "a JPEG image of {w} by {h} pixels decoded to {} samples, fewer than it needs",
+            pixels.len()
+        ));
+        return None;
+    }
+    if ycck {
+        ycck_to_cmyk(&mut pixels);
+    }
+    Some(JpegSamples {
+        data: pixels,
+        width: w,
+        height: h,
+        components,
+    })
+}
+
+/// YCCK to CMYK in place, the way libjpeg does it: the first three components are the YCbCr of
+/// the *complements* of C, M and Y, so each of those is 255 minus the matching RGB value, and K
+/// is stored as it is.
+fn ycck_to_cmyk(pixels: &mut [u8]) {
+    for px in pixels.chunks_exact_mut(4) {
+        let [c0, c1, c2, _] = px else { continue };
+        let (y, cb, cr) = (i32::from(*c0), i32::from(*c1) - 128, i32::from(*c2) - 128);
+        let r = y + ((91_881 * cr + 32_768) >> 16);
+        let g = y + ((-22_554 * cb - 46_802 * cr + 32_768) >> 16);
+        let b = y + ((116_130 * cb + 32_768) >> 16);
+        *c0 = 255 - r.clamp(0, 255) as u8;
+        *c1 = 255 - g.clamp(0, 255) as u8;
+        *c2 = 255 - b.clamp(0, 255) as u8;
+    }
 }
 
 /// Linearly interpolate `t` in `0.0..=1.0` across a `/Decode` `[lo, hi]` pair.
@@ -3628,5 +3722,120 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A 16 x 16 CMYK JPEG written by Pillow, so with an Adobe marker and the inverted samples
+    /// those files carry: 8 x 8 quadrants of pure cyan, magenta, yellow and black ink.
+    const ADOBE_CMYK_JPEG: &[u8] = &[
+        0xFF, 0xD8, 0xFF, 0xEE, 0x00, 0x0E, 0x41, 0x64, 0x6F, 0x62, 0x65, 0x00, 0x64, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0xFF, 0xC0, 0x00,
+        0x14, 0x08, 0x00, 0x10, 0x00, 0x10, 0x04, 0x43, 0x11, 0x00, 0x4D, 0x11, 0x00, 0x59, 0x11,
+        0x00, 0x4B, 0x11, 0x00, 0xFF, 0xC4, 0x00, 0x1F, 0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04,
+        0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0xFF, 0xC4, 0x00, 0xB5, 0x10, 0x00, 0x02, 0x01,
+        0x03, 0x03, 0x02, 0x04, 0x03, 0x05, 0x05, 0x04, 0x04, 0x00, 0x00, 0x01, 0x7D, 0x01, 0x02,
+        0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22,
+        0x71, 0x14, 0x32, 0x81, 0x91, 0xA1, 0x08, 0x23, 0x42, 0xB1, 0xC1, 0x15, 0x52, 0xD1, 0xF0,
+        0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0A, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x25, 0x26, 0x27,
+        0x28, 0x29, 0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47,
+        0x48, 0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66,
+        0x67, 0x68, 0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x83, 0x84, 0x85,
+        0x86, 0x87, 0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2,
+        0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8,
+        0xB9, 0xBA, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5,
+        0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA,
+        0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA, 0xFF, 0xDA, 0x00, 0x0E, 0x04,
+        0x43, 0x00, 0x4D, 0x00, 0x59, 0x00, 0x4B, 0x00, 0x00, 0x3F, 0x00, 0xFF, 0x00, 0x3F, 0xFA,
+        0xFE, 0xFE, 0x2B, 0xFB, 0xF8, 0xAF, 0xEF, 0xE2, 0xBF, 0xDF, 0xE2, 0xBF, 0xC0, 0x1E, 0x8A,
+        0x28, 0xAF, 0xF7, 0xF8, 0xAF, 0xF0, 0x07, 0xA2, 0x8A, 0x2B, 0xFD, 0xFE, 0x2B, 0xFC, 0x01,
+        0xEB, 0xFF, 0xD9,
+    ];
+
+    fn cmyk_jpeg_stream(space: &str, decode: Option<[i64; 8]>) -> Stream {
+        let mut dict = Dict::new();
+        dict.set("Width", Object::Int(16));
+        dict.set("Height", Object::Int(16));
+        dict.set("ColorSpace", Object::name(space));
+        dict.set("BitsPerComponent", Object::Int(8));
+        dict.set("Filter", Object::name("DCTDecode"));
+        if let Some(d) = decode {
+            dict.set(
+                "Decode",
+                Object::Array(d.iter().map(|v| Object::Int(*v)).collect()),
+            );
+        }
+        Stream::new(dict, ADOBE_CMYK_JPEG.to_vec())
+    }
+
+    /// The colour at the middle of quadrant `(qx, qy)` of the 16 x 16 picture.
+    fn quadrant(r: &Raster, qx: usize, qy: usize) -> [u8; 3] {
+        let i = ((qy * 8 + 4) * r.width + qx * 8 + 4) * 4;
+        [r.pixels[i], r.pixels[i + 1], r.pixels[i + 2]]
+    }
+
+    const INVERTING_DECODE: [i64; 8] = [1, 0, 1, 0, 1, 0, 1, 0];
+
+    #[test]
+    fn an_adobe_cmyk_jpeg_with_the_inverting_decode_array_is_drawn_the_right_way_round() {
+        // These files store each ink inverted and say so with `/Decode [1 0 1 0 1 0 1 0]`.
+        // Converting the JPEG to RGB first and then applying that array draws the exact
+        // negative, which is the bug this pins. The assertions name the darkest channel, so
+        // they hold whatever the CMYK to RGB conversion is.
+        let (raster, notes) = decode_ok(&cmyk_jpeg_stream("DeviceCMYK", Some(INVERTING_DECODE)));
+        assert!(notes.is_empty(), "{notes:?}");
+        let (cyan, magenta, yellow, black) = (
+            quadrant(&raster, 0, 0),
+            quadrant(&raster, 1, 0),
+            quadrant(&raster, 0, 1),
+            quadrant(&raster, 1, 1),
+        );
+        assert!(
+            cyan[0] < 128 && cyan[0] < cyan[1] && cyan[0] < cyan[2],
+            "cyan removes red: {cyan:?}"
+        );
+        assert!(
+            magenta[1] < 128 && magenta[1] < magenta[0] && magenta[1] < magenta[2],
+            "magenta removes green: {magenta:?}"
+        );
+        assert!(
+            yellow[2] < 128 && yellow[2] < yellow[0] && yellow[2] < yellow[1],
+            "yellow removes blue: {yellow:?}"
+        );
+        assert!(
+            black.iter().all(|&c| c < 96),
+            "black ink is dark, not white: {black:?}"
+        );
+    }
+
+    #[test]
+    fn the_same_jpeg_without_a_decode_array_is_read_as_stored_and_not_inverted_behind_its_back() {
+        // Without the array the stored samples are the ink values, so the cyan quadrant
+        // (stored C 0, M 255, Y 255, K 255) is read as full black ink and comes out dark. A
+        // decoder that "helpfully" undid the Adobe inversion itself would show cyan here.
+        let (raster, _) = decode_ok(&cmyk_jpeg_stream("DeviceCMYK", None));
+        let cyan = quadrant(&raster, 0, 0);
+        assert!(
+            cyan.iter().all(|&c| c < 64),
+            "stored samples are taken at face value: {cyan:?}"
+        );
+    }
+
+    #[test]
+    fn a_jpeg_whose_components_disagree_with_its_colour_space_is_read_in_the_one_that_fits_and_says_so()
+     {
+        // Four components under a three-component space: the file's own count wins, the
+        // image is still drawn, and the disagreement is reported rather than hidden.
+        let (raster, notes) = decode_ok(&cmyk_jpeg_stream("DeviceRGB", Some(INVERTING_DECODE)));
+        assert_eq!((raster.width, raster.height), (16, 16));
+        assert!(said(&notes).contains("4 components"), "{notes:?}");
+        let cyan = quadrant(&raster, 0, 0);
+        assert!(
+            cyan[0] < cyan[1] && cyan[0] < cyan[2],
+            "read as CMYK, not as RGB: {cyan:?}"
+        );
     }
 }
