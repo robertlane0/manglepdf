@@ -24,6 +24,14 @@
 //! Nothing here uses a clock or a random source. The seed selects which optional
 //! features a fixture carries; the same seed always produces the same bytes.
 
+mod codec;
+mod doc;
+mod f16;
+mod f17;
+mod f18;
+mod fax;
+mod jbig2;
+mod jpeg;
 mod writer;
 
 use std::fmt::Write as _;
@@ -865,6 +873,86 @@ fn fixtures() -> Vec<Fixture> {
             expect: Expectation::Valid,
             reader_repairs: false,
             build: f12_render_paths_clip,
+        },
+        Fixture {
+            id: "F16",
+            name: "render_images",
+            purpose: "every way the renderer has to read an image: depths, decode arrays, masks, JPEG variants, filter chains, inline images, a 20000 x 20000 bilevel image and downscaling",
+            features: &[
+                "bpc-1-2-4-8-16",
+                "indexed",
+                "decode-arrays",
+                "stencil-mask",
+                "colour-key-mask",
+                "explicit-mask",
+                "soft-mask",
+                "soft-mask-matte",
+                "soft-mask-other-size",
+                "dct-baseline",
+                "dct-progressive",
+                "dct-adobe-cmyk",
+                "dct-adobe-ycck",
+                "dct-adobe-rgb",
+                "predictors",
+                "lzw-early-change",
+                "run-length",
+                "filter-chains",
+                "inline-images",
+                "huge-bilevel",
+                "downscale",
+            ],
+            pages: 8,
+            text: &[],
+            expect: Expectation::Valid,
+            reader_repairs: false,
+            build: f16::build,
+        },
+        Fixture {
+            id: "F17",
+            name: "render_ccitt_jbig2",
+            purpose: "CCITT Group 3 and 4 in every parameter combination, and JBIG2 generic, MMR and symbol/text regions with globals",
+            features: &[
+                "ccitt-g4",
+                "ccitt-g3-1d",
+                "ccitt-g3-2d",
+                "ccitt-eol",
+                "ccitt-byte-align",
+                "ccitt-black-is-1",
+                "ccitt-damaged-rows",
+                "ccitt-all-run-lengths",
+                "jbig2-generic-arith",
+                "jbig2-template-0-3",
+                "jbig2-tpgdon",
+                "jbig2-adaptive-pixels",
+                "jbig2-mmr",
+                "jbig2-symbol-text",
+                "jbig2-globals",
+            ],
+            pages: 10,
+            text: &[],
+            expect: Expectation::Valid,
+            reader_repairs: false,
+            build: f17::build,
+        },
+        Fixture {
+            id: "F18",
+            name: "render_jpx",
+            purpose: "JPEG 2000: raw codestreams, JP2 files, palette, opacity channels, tiles, 16-bit and 9/7 irreversible",
+            features: &[
+                "jpx-codestream",
+                "jpx-jp2",
+                "jpx-palette",
+                "jpx-smask-in-data",
+                "jpx-tiles",
+                "jpx-16bit",
+                "jpx-irreversible",
+                "jpx-cmyk",
+            ],
+            pages: 6,
+            text: &[],
+            expect: Expectation::Valid,
+            reader_repairs: false,
+            build: f18::build,
         },
         Fixture {
             id: "F23",

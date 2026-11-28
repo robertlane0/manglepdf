@@ -114,6 +114,42 @@ features = ["paths", "clips", "fill-rule", "dashes", "transparency"]
 text = []
 
 [[fixture]]
+id = "F16"
+file = "F16_render_images.pdf"
+purpose = "every way the renderer has to read an image: depths, decode arrays, masks, JPEG variants, filter chains, inline images, a 20000 x 20000 bilevel image and downscaling"
+pages = 8
+bytes = 185197
+expect = "valid"
+reader_repairs = false
+sha256 = "8df55a9c8b21dafb126ef845bf9135812200f2b630aed7292927c8c7d9447e8b"
+features = ["bpc-1-2-4-8-16", "indexed", "decode-arrays", "stencil-mask", "colour-key-mask", "explicit-mask", "soft-mask", "soft-mask-matte", "soft-mask-other-size", "dct-baseline", "dct-progressive", "dct-adobe-cmyk", "dct-adobe-ycck", "dct-adobe-rgb", "predictors", "lzw-early-change", "run-length", "filter-chains", "inline-images", "huge-bilevel", "downscale"]
+text = []
+
+[[fixture]]
+id = "F17"
+file = "F17_render_ccitt_jbig2.pdf"
+purpose = "CCITT Group 3 and 4 in every parameter combination, and JBIG2 generic, MMR and symbol/text regions with globals"
+pages = 10
+bytes = 56562
+expect = "valid"
+reader_repairs = false
+sha256 = "7b65d98bb8fc90416b2e08b934f72475f3fac3631e24f55267c36d39841450e0"
+features = ["ccitt-g4", "ccitt-g3-1d", "ccitt-g3-2d", "ccitt-eol", "ccitt-byte-align", "ccitt-black-is-1", "ccitt-damaged-rows", "ccitt-all-run-lengths", "jbig2-generic-arith", "jbig2-template-0-3", "jbig2-tpgdon", "jbig2-adaptive-pixels", "jbig2-mmr", "jbig2-symbol-text", "jbig2-globals"]
+text = []
+
+[[fixture]]
+id = "F18"
+file = "F18_render_jpx.pdf"
+purpose = "JPEG 2000: raw codestreams, JP2 files, palette, opacity channels, tiles, 16-bit and 9/7 irreversible"
+pages = 6
+bytes = 22132
+expect = "valid"
+reader_repairs = false
+sha256 = "c0e2c655af8d64e17e70fb9276c67780d5e7e57d18a73233d0b5ac02e3e50a59"
+features = ["jpx-codestream", "jpx-jp2", "jpx-palette", "jpx-smask-in-data", "jpx-tiles", "jpx-16bit", "jpx-irreversible", "jpx-cmyk"]
+text = []
+
+[[fixture]]
 id = "F23"
 file = "F23_annots_foreign.pdf"
 purpose = "annotations in the styles other producers write them"
