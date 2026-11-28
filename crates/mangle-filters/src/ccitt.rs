@@ -410,6 +410,12 @@ fn read_mode(bits: &mut Bits<'_>) -> Option<Mode> {
     None
 }
 
+/// The longest run a stream may build. A run is any number of make-up codes and then one
+/// terminating code, so it can be as long as the line is wide: a blank line of 4960 pixels, an
+/// A4 page at 600 dpi, is `2560 + 2368 + 32`. The ceiling only stops a hostile stream of endless
+/// make-up codes, and each one costs the stream at least eleven bits.
+const MAX_RUN: u32 = 1 << 24;
+
 /// Decode one run of the given colour: make-up codes then a terminating code.
 fn read_run(bits: &mut Bits<'_>, black: bool) -> Option<u32> {
     let t = tables();
@@ -433,7 +439,7 @@ fn read_run(bits: &mut Bits<'_>, black: bool) -> Option<u32> {
         if leaf < 64 {
             return Some(total);
         }
-        if total > 2560 {
+        if total > MAX_RUN {
             return None;
         }
     }
@@ -597,7 +603,9 @@ pub fn ccitt_decode_with_damage(data: &[u8], p: &CcittParams) -> FilterResult<Cc
     while bits.peek(12) == Some(0) && !bits.eod() {
         bits.pos += 12;
     }
-    if bits.at_eol() {
+    // Group 3 two-dimensional lines are each preceded by an EOL *and a tag bit*, which the row
+    // loop reads, so the first EOL is left for it.
+    if p.variant != Variant::G3_2D && bits.at_eol() {
         bits.pos += 12;
     }
 
@@ -611,10 +619,21 @@ pub fn ccitt_decode_with_damage(data: &[u8], p: &CcittParams) -> FilterResult<Cc
         if bits.eod() {
             break;
         }
-        // Group 3 lines may be preceded by an EOL; Group 4 never is.
+        // Group 3 lines may be preceded by an EOL; Group 4 never is. A two-dimensional Group 3
+        // line always is, and the EOL is followed by one tag bit: 1 says the line that follows
+        // is coded one-dimensionally and 0 that it is coded against the line above, which is
+        // what lets a reader resynchronise on any line. Several EOLs in a row are the end of
+        // the data, each with its tag, and the last tag read is the one that counts.
+        let mut one_d = false;
+        let mut tagged = false;
         if p.variant != Variant::G4 {
             while bits.at_eol() {
                 bits.pos += 12;
+                if p.variant == Variant::G3_2D {
+                    one_d = bits.peek(1) == Some(1);
+                    tagged = true;
+                    bits.pos += 1;
+                }
                 if bits.eod() {
                     break 'rows;
                 }
@@ -626,8 +645,9 @@ pub fn ccitt_decode_with_damage(data: &[u8], p: &CcittParams) -> FilterResult<Cc
 
         let outcome = match p.variant {
             Variant::G3_1D => decode_line_1d(&mut bits, width),
-            Variant::G3_2D => decode_line_2d(&mut bits, width, &reference, false),
-            Variant::G4 => decode_line_2d(&mut bits, width, &reference, true),
+            Variant::G3_2D if tagged && one_d => decode_line_1d(&mut bits, width),
+            Variant::G3_2D => decode_line_2d(&mut bits, width, &reference),
+            Variant::G4 => decode_line_2d(&mut bits, width, &reference),
         };
         let mut row = outcome.line.samples(width);
         if !p.black_is_1 {
@@ -696,7 +716,9 @@ fn resync(bits: &mut Bits<'_>, variant: Variant) -> bool {
         while !bits.eod() && !bits.at_eol() {
             bits.pos += 1;
         }
-        if bits.at_eol() {
+        // A two-dimensional line's EOL carries the tag the next line is read by, so it is left
+        // for the row loop to consume with its tag.
+        if variant != Variant::G3_2D && bits.at_eol() {
             bits.pos += 12;
         }
     }
@@ -799,12 +821,7 @@ fn read_pair(bits: &mut Bits<'_>, a0: i64, colour: bool) -> Option<(i64, i64)> {
 /// to add a run length to — adding one to `b1` instead of to `a0` puts the run outside the
 /// row whenever the reference line is blank, which loses the change point and leaves the
 /// next line to be read against a reference that was never written.
-fn decode_line_2d(
-    bits: &mut Bits<'_>,
-    width: usize,
-    reference: &Line,
-    pure_2d: bool,
-) -> LineOutcome {
+fn decode_line_2d(bits: &mut Bits<'_>, width: usize, reference: &Line) -> LineOutcome {
     let w = i64::try_from(width).unwrap_or(i64::MAX);
     let mut line = Line::default();
     // The imaginary white element just before the first sample, so the first run starts at 0.
@@ -833,23 +850,6 @@ fn decode_line_2d(
         // the end of the row, so the coding line may run to the end of it too.
         let b1 = if b1 < 0 { w } else { b1 };
         let b2 = if b2 < 0 { w } else { b2 };
-
-        // T.4: a pair of runs is coded in 1D when the element to the right of `a0` is within
-        // three of `a0` — counted from `a0` itself, which at the start of a line is the
-        // imaginary element at -1. T.6 forbids that, and says so with pure_2d.
-        if !pure_2d && b1 - a0 <= 3 {
-            let Some(pair) = read_pair(bits, a0, colour) else {
-                return LineOutcome {
-                    line,
-                    damaged: true,
-                };
-            };
-            let (mid, next) = pair;
-            line.push_change(mid, w);
-            line.push_change(next, w);
-            a0 = next;
-            continue;
-        }
 
         let Some(mode) = read_mode(bits) else {
             return LineOutcome {
@@ -1111,7 +1111,8 @@ mod tests {
         // then the element that ends the line is at the width, so a vertical zero.
         // White 0 to 6, black 7 to 12.
         let row1 = "00000110101";
-        let bits = format!("000000000001{row0}000000000001{row1}");
+        // Each line is an EOL, a tag bit (0: coded against the line above), then the line.
+        let bits = format!("0000000000010{row0}0000000000010{row1}");
         let out = ccitt_decode(&pack(&bits), &p).expect("decode");
         assert_eq!(out.len(), 2 * 24, "two rows of 24");
         assert_eq!(
@@ -1132,7 +1133,7 @@ mod tests {
 
     /// Pass mode, and the 1D pair that Group 3 allows where T.6 does not.
     #[test]
-    fn a_group_3_2d_line_uses_pass_mode_and_one_d_pairs() {
+    fn a_group_3_2d_line_is_coded_against_the_line_above_by_pass_and_vertical_modes() {
         let p = CcittParams {
             variant: Variant::G3_2D,
             columns: 24,
@@ -1140,16 +1141,19 @@ mod tests {
             black_is_1: true,
             ..Default::default()
         };
-        // Row 0, with nothing to read against: two horizontal pairs — white 4 (`1011`) then
-        // black 4 (`011`), and white 2 (`0111`) then black 6 (`0010`) — put elements at 4, 8,
+        // Row 0, with nothing to read against: two horizontal pairs, white 4 (`1011`) then
+        // black 4 (`011`), and white 2 (`0111`) then black 6 (`0010`), put elements at 4, 8,
         // 10 and 16, and a vertical zero ends the line. Black 4-7 and 10-15.
         let row0 = "0011011011001011100101";
-        // Row 1, against those four elements: its first element is 10, past the second of
-        // them, so a pass (`0001`) sets `a0` to 8. `b1` is then 10, within three of 8, so the
-        // pair is coded as bare runs — white 2 (`0111`) and black 4 (`011`) — and a vertical
-        // zero ends the line. Black 10-13.
-        let row1 = "000101110111";
-        let bits = format!("000000000001{row0}000000000001{row1}");
+        // Row 1, against those four elements. Its first element is 10, past the second of
+        // them, so a pass (`0001`) sets `a0` to 8; `b1` is then 10, so a vertical zero (`1`)
+        // puts an element there; the next, at 14, is two left of `b1` = 16, a VL2 (`000010`);
+        // and a vertical zero ends the line. Black 10-13. There are no bare runs in this: a
+        // two-dimensional line is modes and nothing else, which libtiff, mutool and poppler
+        // all read the same way.
+        let row1 = "000110000101";
+        // Each line is an EOL, a tag bit (0: coded against the line above), then the line.
+        let bits = format!("0000000000010{row0}0000000000010{row1}");
         let out = ccitt_decode(&pack(&bits), &p).expect("decode");
         assert_eq!(out.len(), 2 * 24, "two rows of 24");
         assert_eq!(
@@ -1172,7 +1176,7 @@ mod tests {
     /// -1, so Group 3 codes the pair as bare runs and T.6 has to write a horizontal mode and
     /// the same two runs. What T.6 forbids is the mode code's absence, and nothing else.
     #[test]
-    fn group_4_codes_what_group_3_would_have_coded_in_1d() {
+    fn group_3_2d_and_group_4_code_a_line_identically() {
         let p = |v| CcittParams {
             variant: v,
             columns: 24,
@@ -1180,23 +1184,26 @@ mod tests {
             black_is_1: true,
             ..Default::default()
         };
-        // Row 0: white 2 (`0111`), black 4 (`011`), white 18 — a horizontal pair and a
+        // Row 0: white 2 (`0111`), black 4 (`011`), white 18: a horizontal pair and a
         // vertical zero. Black 2-5.
         let row0 = "00101110111";
-        // Row 1 repeats it, against elements 2 and 6.
-        let row1_g3 = "01110111"; // bare runs, then the vertical zero that ends the line
-        let row1_g4 = "111"; // vertical zero at 2, at 6, and at the width
+        // Row 1 repeats it, against elements 2 and 6: a vertical zero at 2, at 6 and at the
+        // width. T.4 two-dimensional coding and T.6 use the same line codes; what differs is
+        // the framing, and a decoder that gave Group 3 a coding of its own (bare runs where
+        // `b1` is near `a0`) was reading a stream no encoder writes.
+        let row1 = "111";
         let want = [
             0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ];
-        for (variant, row1) in [(Variant::G3_2D, row1_g3), (Variant::G4, row1_g4)] {
-            // Group 3 puts an EOL before every line; T.6 has no EOL at all.
-            let eol = if variant == Variant::G4 {
-                ""
+        for variant in [Variant::G3_2D, Variant::G4] {
+            // Group 3 puts an EOL before every line, and a two-dimensional one follows it with
+            // a tag bit (0: coded against the line above); T.6 has neither.
+            let (eol, tag) = if variant == Variant::G4 {
+                ("", "")
             } else {
-                "000000000001"
+                ("000000000001", "0")
             };
-            let bits = format!("{eol}{row0}{eol}{row1}");
+            let bits = format!("{eol}{tag}{row0}{eol}{tag}{row1}");
             let out = ccitt_decode(&pack(&bits), &p(variant)).expect("decode");
             assert_eq!(out.len(), 2 * 24, "{variant:?}: two rows of 24");
             assert_eq!(&out[..24], &want, "{variant:?}: row 0");
@@ -1239,6 +1246,70 @@ mod tests {
             out,
             vec![0, 0, 0, 1, 1, 1, 1, 1],
             "three white then five black, the black reaching the right margin"
+        );
+    }
+
+    #[test]
+    fn a_group_3_2d_stream_reads_the_tag_bit_after_each_eol() {
+        // Width 8, three rows: a one-dimensional all-white line (tag 1, white 8 = `10011`), a
+        // two-dimensional line against it (tag 0, a vertical zero = `1`), and a one-dimensional
+        // line (tag 1) of white 3 (`1000`) and black 5 (`0011`). Read without the tags every
+        // line is taken for two-dimensional, which is what failed on real fax data.
+        let p = CcittParams {
+            variant: Variant::G3_2D,
+            columns: 8,
+            rows: 3,
+            black_is_1: true,
+            ..Default::default()
+        };
+        let bits = "000000000001110011000000000001010000000000011100000011";
+        let out = ccitt_decode(&pack(bits), &p).expect("decode");
+        assert_eq!(
+            out,
+            [vec![0u8; 8], vec![0u8; 8], vec![0, 0, 0, 1, 1, 1, 1, 1]].concat()
+        );
+    }
+
+    #[test]
+    fn a_run_built_from_several_make_up_codes_is_one_run() {
+        // 4960 white pixels, a blank line on an A4 page at 600 dpi: the make-up codes for
+        // 2560 and 2368, then a terminating 32. A ceiling of 2560 on the running total
+        // refused every blank line of a wide scan as damaged.
+        let p = CcittParams {
+            variant: Variant::G3_1D,
+            columns: 4960,
+            rows: 1,
+            black_is_1: true,
+            ..Default::default()
+        };
+        let bits = "000000011111000000011100".to_string() + "00011011";
+        let out = ccitt_decode_with_damage(&pack(&bits), &p).expect("decode");
+        assert_eq!(out.damaged_rows, 0, "{:?}", out.note);
+        assert_eq!(out.samples, vec![0u8; 4960]);
+    }
+
+    #[test]
+    fn a_damaged_group_3_2d_line_resynchronises_on_the_next_eol_and_keeps_its_tag() {
+        // Line 1 is garbage after its tag. The scan for the next EOL must stop *at* it, so the
+        // row loop reads that EOL's tag (1: one-dimensional) and the third line decodes.
+        let p = CcittParams {
+            variant: Variant::G3_2D,
+            columns: 8,
+            rows: 3,
+            black_is_1: true,
+            ..Default::default()
+        };
+        let bits = "000000000001110011".to_string()
+            + "0000000000010"
+            + "00000010"
+            + "000000000001110000011";
+        let out = ccitt_decode_with_damage(&pack(&bits), &p).expect("decode");
+        assert_eq!(out.damaged_rows, 1, "{:?}", out.note);
+        assert_eq!(
+            out.samples.get(16..),
+            Some(&[0u8, 0, 0, 1, 1, 1, 1, 1][..]),
+            "{:?}",
+            out.samples
         );
     }
 }

@@ -19,49 +19,62 @@ use crate::jbig2::{self, Bitmap, Generic};
 type Rows = Vec<Vec<bool>>;
 type Img = (Entries, Vec<u8>, usize, usize);
 
-/// A fax-like page: a frame, lines of word-like noise, a diagonal, a solid block, a stair.
+/// A fax-like page made of chunky features: a frame, lines of word-like bars three pixels wide,
+/// a thick diagonal, a solid block and a stair. Chunky on purpose: it is drawn six pixels to a
+/// sample, so a renderer that places a block a pixel off costs a sliver and not the page, and
+/// bars that tall and wide repeat from row to row, which is what typical prediction feeds on.
+/// What *decodes* is checked against the oracles' native bitmaps, exactly.
 fn doc_rows(w: usize, h: usize, seed: u64) -> Rows {
     let mut rng = Rng::new(seed);
     let mut rows = vec![vec![false; w]; h];
     for x in 0..w {
-        rows[0][x] = true;
-        rows[h - 1][x] = true;
+        for t in 0..2 {
+            rows[t][x] = true;
+            rows[h - 1 - t][x] = true;
+        }
     }
     for row in &mut rows {
-        row[0] = true;
-        row[w - 1] = true;
+        for t in 0..2 {
+            row[t] = true;
+            row[w - 1 - t] = true;
+        }
     }
-    let mut y = 12;
-    while y + 16 < h - 28 {
-        let mut x = 12;
-        while x + 40 < w - 12 {
-            let word = 12 + (rng.next_u32() % 40) as usize;
-            for wx in x..(x + word).min(w - 12) {
+    let mut y = 8;
+    while y + 14 < h - 24 {
+        let mut x = 8;
+        while x + 30 < w - 8 {
+            let word = 10 + (rng.next_u32() % 20) as usize;
+            let mut wx = x;
+            while wx + 3 <= (x + word).min(w - 8) {
                 if rng.next_u32() % 3 != 0 {
-                    let top = y + (rng.next_u32() % 4) as usize;
-                    let len = 4 + (rng.next_u32() % 7) as usize;
-                    for r in top..(top + len).min(h - 2) {
-                        rows[r][wx] = true;
+                    let top = y + (rng.next_u32() % 3) as usize;
+                    let len = 5 + (rng.next_u32() % 5) as usize;
+                    for row in rows.iter_mut().take((top + len).min(h - 3)).skip(top) {
+                        for cell in row.iter_mut().skip(wx).take(3) {
+                            *cell = true;
+                        }
                     }
                 }
+                wx += 4;
             }
-            x += word + 8 + (rng.next_u32() % 8) as usize;
+            x += word + 6 + (rng.next_u32() % 6) as usize;
         }
-        y += 18;
+        y += 12;
     }
     for x in 10..w - 10 {
         let yy = h - 10 - (x - 10) * (h - 20) / (w - 20);
-        rows[yy][x] = true;
-        rows[yy - 1][x] = true;
+        for r in yy - 1..=yy + 1 {
+            rows[r][x] = true;
+        }
     }
-    for row in rows.iter_mut().take(h - 16).skip(h - 40) {
-        for cell in row.iter_mut().take(w / 2 + 60).skip(w / 2) {
+    for row in rows.iter_mut().take(h - 12).skip(h - 28) {
+        for cell in row.iter_mut().take(w / 2 + 30).skip(w / 2) {
             *cell = true;
         }
     }
-    for i in 0..24 {
-        for x in (w - 40)..(w - 40 + i) {
-            rows[8 + i][x] = true;
+    for i in 0..16 {
+        for x in (w - 26)..(w - 26 + i) {
+            rows[6 + i][x] = true;
         }
     }
     rows
@@ -134,12 +147,12 @@ const fn fax(k: i32, eol: bool, byte_align: bool, end_block: bool) -> Fax {
 
 fn polarity(d: &mut Doc, rows: &Rows) {
     let (w, h) = (rows[0].len(), rows.len());
-    let mut pg = Page::new(2192, 368);
-    pg.rect("0.85 0.90 0.55", (0, 0), (2192, 368));
+    let mut pg = Page::new(24 + 4 * 792, 24 + 480 + 24);
+    pg.rect("0.85 0.90 0.55", (0, 0), (24 + 4 * 792, 24 + 480 + 24));
     let g4 = fax(-1, false, false, true);
     let data = fax::encode(rows, w, &g4).bytes;
-    let at = |i: u32| (24 + i * 536, 24);
-    let size = (w as u32 * 2, h as u32 * 2);
+    let at = |i: u32| (24 + i * 792, 24);
+    let size = (w as u32 * 6, h as u32 * 6);
     let plain = fax_entries(w, h, &g4, " /BlackIs1 true");
     pg.place(d, &plain, &data, at(0), size);
     let fixed = fax_entries(w, h, &g4, " /BlackIs1 true").with("Decode", "[1 0]");
@@ -185,8 +198,8 @@ fn damaged(d: &mut Doc, rows: &Rows) {
             (e, good.bytes, w, h),
             (fax_entries(w, h, &f, ""), bad.bytes, w, h),
         ],
-        1100,
-        2,
+        2500,
+        6,
     );
 }
 
@@ -236,7 +249,7 @@ fn jbig2_arith(d: &mut Doc, rows: &Rows) {
         .iter()
         .map(|g| (jb2_entries(w, h), jbig2::generic_stream(&bm, g), w, h))
         .collect();
-    strip_page(d, &imgs, 1600, 2);
+    strip_page(d, &imgs, 2500, 6);
 }
 
 fn jbig2_mmr(d: &mut Doc, rows: &Rows) {
@@ -245,7 +258,7 @@ fn jbig2_mmr(d: &mut Doc, rows: &Rows) {
         .iter()
         .map(|&eofb| (jb2_entries(w, h), jbig2::mmr_stream(rows, eofb), w, h))
         .collect();
-    strip_page(d, &imgs, 1100, 2);
+    strip_page(d, &imgs, 2500, 6);
 }
 
 fn jbig2_symbols(d: &mut Doc) {
@@ -269,7 +282,7 @@ fn jbig2_symbols(d: &mut Doc) {
 
 pub(crate) fn build(_seed: u64) -> Vec<u8> {
     let mut d = Doc::new();
-    let doc = doc_rows(256, 160, 7);
+    let doc = doc_rows(128, 80, 7);
     let g4 = fax(-1, false, false, true);
     // Group 4: plain, byte-aligned rows, and no end-of-block code (the reader stops at /Rows).
     strip_page(
@@ -279,8 +292,8 @@ pub(crate) fn build(_seed: u64) -> Vec<u8> {
             fax_image(&doc, &fax(-1, false, true, true), ""),
             fax_image(&doc, &fax(-1, false, false, false), ""),
         ],
-        1600,
-        2,
+        2500,
+        6,
     );
     // Group 3 one-dimensional: with end-of-line codes, bare, and byte-aligned.
     strip_page(
@@ -290,8 +303,8 @@ pub(crate) fn build(_seed: u64) -> Vec<u8> {
             fax_image(&doc, &fax(0, false, false, true), ""),
             fax_image(&doc, &fax(0, false, true, true), ""),
         ],
-        1600,
-        2,
+        2500,
+        6,
     );
     // Group 3 two-dimensional: every fourth row, and every second row, coded one-dimensionally.
     strip_page(
@@ -300,8 +313,8 @@ pub(crate) fn build(_seed: u64) -> Vec<u8> {
             fax_image(&doc, &fax(4, true, false, true), ""),
             fax_image(&doc, &fax(2, true, false, true), ""),
         ],
-        1100,
-        2,
+        2500,
+        6,
     );
     polarity(&mut d, &doc);
     let runs = runs_rows();

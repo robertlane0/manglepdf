@@ -600,11 +600,13 @@ fn a_four_component_icc_profile_is_cmyk() {
         "an `/N 4` profile converts through its `/Alternate`: {:?}",
         render.notes
     );
-    assert_eq!(
-        deepest(&render.image, 20, 20, 80, 80),
-        [0, 255, 255],
-        "CMYK is subtractive, so 1 0 0 0 is cyan and nothing else — read as RGB it would be \
-         red"
+    // Cyan as Adobe draws it, (0, 174, 239): no red, and green and blue partly there. Read as
+    // RGB it would be red; converted the naive way it would be (0, 255, 255), which no press
+    // can print (docs/decisions/0008-cmyk-conversion.md).
+    let got = deepest(&render.image, 20, 20, 80, 80);
+    assert!(
+        got[0] == 0 && got[1].abs_diff(174) <= 1 && got[2].abs_diff(239) <= 1,
+        "CMYK is subtractive, so 1 0 0 0 is cyan and nothing else, got {got:?}"
     );
 }
 
@@ -7734,19 +7736,22 @@ fn a_mask_that_is_a_whole_page_of_itself_is_reported_and_the_image_is_still_draw
     );
 }
 
-/// A mask above the bound is refused, and its stream is never asked for.
+/// A mask above the sample budget is refused, and its stream is never asked for.
 ///
-/// The mask claims 34862 by 4332 pixels and its stream is a Flate bomb, so a renderer that
-/// decoded the stream first and refused afterwards would report the bomb alongside the bound.
-/// This one reports only the bound, which is what "refused before it was decoded" looks like
-/// from the outside. [`image::tests::a_mask_above_the_bound_does_not_grow_the_address_space`]
-/// is the same claim measured in kilobytes rather than in words.
+/// The mask claims 40000 by 10000 eight-bit samples, 400 MB, more than an image may carry
+/// however small it is drawn, and its stream is a Flate bomb. A renderer that decoded the
+/// stream first and refused afterwards would report the bomb alongside the budget; this one
+/// reports only the budget, which is what "refused before it was decoded" looks like from the
+/// outside. `mask_bound.rs` is the same claim measured in kilobytes rather than in words.
+///
+/// A mask that is merely large in *pixels* is not refused: the page says how big it will be
+/// drawn, and it is read at that size (see the `image` tests).
 #[test]
-fn a_mask_above_the_bound_is_refused_without_its_stream_being_decoded() {
+fn a_mask_above_the_sample_budget_is_refused_without_its_stream_being_decoded() {
     let bomb = vec![0u8; 19 * 1024 * 1024];
     let packed = mangle_filters::deflate(&bomb, mangle_filters::DeflateLevel::Default);
     let mask = mask_object(
-        "/Type /XObject /Subtype /Image /Width 34862 /Height 4332 /BitsPerComponent 8 \
+        "/Type /XObject /Subtype /Image /Width 40000 /Height 10000 /BitsPerComponent 8 \
          /ColorSpace /DeviceGray /Filter /FlateDecode",
         &packed,
     );
@@ -7757,7 +7762,7 @@ fn a_mask_above_the_bound_is_refused_without_its_stream_being_decoded() {
     let said = render.notes.join("; ");
     assert!(
         said.contains("soft mask") && said.contains("above the"),
-        "refused on the bound: {:?}",
+        "refused on the budget: {:?}",
         render.notes
     );
     assert!(
@@ -7771,36 +7776,43 @@ fn a_mask_above_the_bound_is_refused_without_its_stream_being_decoded() {
     );
 }
 
-/// The boundary, end to end: a mask of exactly `MAX_IMAGE_PIXELS` samples is inside the bound
-/// and one pixel over is outside it.
+/// The boundary, end to end, at the byte budget: a mask of exactly `MAX_SAMPLE_BYTES` samples
+/// is inside it and one byte more is outside.
 ///
-/// The mask at the bound is not decoded — 604 MB of RGBA is not something a test may ask for —
+/// The mask at the budget is not decoded, because 256 MB is not something a test may ask for,
 /// so what is asserted is the *reason* for its refusal, which is the only place the boundary
-/// is visible. A mask at the bound is refused for having no samples; one pixel over is refused
-/// for being too big, and the note says so.
+/// is visible: a mask at the budget is refused for having no samples, one byte over for being
+/// too big, and the note says so. A mask large in pixels but within the budget is read at the
+/// size the page shows it and is refused for neither.
 #[test]
-fn a_mask_at_the_bound_is_refused_for_being_empty_and_one_pixel_over_for_being_big() {
-    let at_bound = mask_object(
-        "/Type /XObject /Subtype /Image /Width 8192 /Height 8192 /BitsPerComponent 8 \
-         /ColorSpace /DeviceGray",
-        &[0; 8],
-    );
-    let over = mask_object(
-        "/Type /XObject /Subtype /Image /Width 8193 /Height 8192 /BitsPerComponent 8 \
-         /ColorSpace /DeviceGray",
-        &[0; 8],
-    );
-    let inside = render(masked_image_page(&at_bound), 1.0);
-    let outside = render(masked_image_page(&over), 1.0);
+fn a_mask_at_the_sample_budget_is_refused_for_being_empty_and_one_byte_over_for_being_big() {
+    let mask_of = |w: usize, h: usize| {
+        mask_object(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width {w} /Height {h} /BitsPerComponent 8 \
+                 /ColorSpace /DeviceGray"
+            ),
+            &[0; 8],
+        )
+    };
+    let inside = render(masked_image_page(&mask_of(16384, 16384)), 1.0);
+    let outside = render(masked_image_page(&mask_of(16385, 16384)), 1.0);
+    let reducible = render(masked_image_page(&mask_of(8193, 8192)), 1.0);
     assert!(
         !inside.notes.join("; ").contains("above the"),
-        "8192 by 8192 is exactly the bound, so the bound cannot be the reason: {:?}",
+        "16384 by 16384 eight-bit samples is exactly the budget, so it cannot be the reason: {:?}",
         inside.notes
     );
     assert!(
         outside.notes.join("; ").contains("above the"),
-        "one pixel over is refused on the bound rather than on its samples: {:?}",
+        "one byte over is refused on the budget rather than on its samples: {:?}",
         outside.notes
+    );
+    assert!(
+        !reducible.notes.join("; ").contains("above the"),
+        "a mask of 67 million pixels is within the budget and is read at the size the page \
+         shows it, so it is refused for neither: {:?}",
+        reducible.notes
     );
 }
 

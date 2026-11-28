@@ -18,7 +18,19 @@ use crate::doc::{
 };
 use crate::{hex, jpeg};
 
-const STEP: u32 = 148;
+/// How many pixels wide each sample of the small test pictures is drawn.
+///
+/// This is chosen for what the gate can resolve, not for the look of the page. Drawn 4 pixels
+/// wide, the blocks of a 32 x 24 picture are mostly edge, and two correct renderers that round
+/// or place them a pixel differently disagree about nearly all of it: measured against each
+/// other the two oracles agree to 0.95 there, and to 0.97 at 12 pixels. A fixture the oracles
+/// cannot agree on cannot certify a renderer.
+const SCALE: u32 = 12;
+/// One 32 x 24 cell and its gap, in pixels.
+const CELL_W: u32 = 32 * SCALE + 24;
+const CELL_H: u32 = 24 * SCALE + 24;
+/// The size a 32 x 24 picture is drawn at.
+const DRAWN: (u32, u32) = (32 * SCALE, 24 * SCALE);
 
 /// How one card image is described.
 struct Kind<'a> {
@@ -66,13 +78,13 @@ const fn rgb(bpc: usize) -> Kind<'static> {
 }
 
 fn depths(d: &mut Doc) {
-    let mut pg = Page::new(750, 500);
+    let mut pg = Page::new(20 + 5 * CELL_W, 20 + 4 * CELL_H);
     for (i, bpc) in [1usize, 2, 4, 8, 16].into_iter().enumerate() {
         put(
             &mut pg,
             d,
             &gray(bpc),
-            (20 + i as u32 * STEP, 20),
+            (20 + i as u32 * CELL_W, 20),
             (32, 24),
             4,
         );
@@ -82,7 +94,7 @@ fn depths(d: &mut Doc) {
             &mut pg,
             d,
             &rgb(bpc),
-            (20 + i as u32 * STEP, 140),
+            (20 + i as u32 * CELL_W, 140),
             (32, 24),
             4,
         );
@@ -93,7 +105,14 @@ fn depths(d: &mut Doc) {
         bpc: 8,
         extra: &[],
     };
-    put(&mut pg, d, &cmyk, (20 + 4 * STEP, 140), (32, 24), 4);
+    put(
+        &mut pg,
+        d,
+        &cmyk,
+        (20 + 4 * CELL_W, 20 + CELL_H),
+        (32, 24),
+        SCALE,
+    );
     for (i, bpc) in [1usize, 2, 4, 8].into_iter().enumerate() {
         let n = 1usize << bpc;
         let cs = format!("[/Indexed /DeviceRGB {} <{}>]", n - 1, palette_hex(n));
@@ -103,7 +122,14 @@ fn depths(d: &mut Doc) {
             bpc,
             extra: &[],
         };
-        put(&mut pg, d, &k, (20 + i as u32 * STEP, 260), (32, 24), 4);
+        put(
+            &mut pg,
+            d,
+            &k,
+            (20 + i as u32 * CELL_W, 20 + 2 * CELL_H),
+            (32, 24),
+            SCALE,
+        );
     }
     let pal: String = (0..16usize).fold(String::new(), |mut s, i| {
         let _ = write!(
@@ -126,7 +152,7 @@ fn depths(d: &mut Doc) {
             bpc: 4,
             extra: &[],
         },
-        (20 + 4 * STEP, 260),
+        (20 + 4 * CELL_W, 260),
         (32, 24),
         4,
     );
@@ -136,18 +162,25 @@ fn depths(d: &mut Doc) {
             &mut pg,
             d,
             &gray(bpc),
-            (20 + i as u32 * STEP, 380),
+            (20 + i as u32 * CELL_W, 380),
             (31, 23),
             4,
         );
     }
-    put(&mut pg, d, &rgb(4), (20 + 3 * STEP, 380), (29, 21), 4);
-    put(&mut pg, d, &gray(16), (20 + 4 * STEP, 380), (31, 23), 4);
+    put(&mut pg, d, &rgb(4), (20 + 3 * CELL_W, 380), (29, 21), SCALE);
+    put(
+        &mut pg,
+        d,
+        &gray(16),
+        (20 + 4 * CELL_W, 380),
+        (31, 23),
+        SCALE,
+    );
     pg.finish(d);
 }
 
 fn decode_arrays(d: &mut Doc) {
-    let mut pg = Page::new(750, 380);
+    let mut pg = Page::new(20 + 5 * CELL_W, 20 + 3 * CELL_H);
     let g8 = |dec: &'static [(&'static str, &'static str)]| Kind {
         cs: "/DeviceGray",
         comps: 1,
@@ -167,7 +200,7 @@ fn decode_arrays(d: &mut Doc) {
         },
     ];
     for (i, k) in row_a.iter().enumerate() {
-        put(&mut pg, d, k, (20 + i as u32 * STEP, 20), (32, 24), 4);
+        put(&mut pg, d, k, (20 + i as u32 * CELL_W, 20), (32, 24), SCALE);
     }
     let rgbk = |bpc, dec: &'static [(&'static str, &'static str)]| Kind {
         cs: "/DeviceRGB",
@@ -183,7 +216,14 @@ fn decode_arrays(d: &mut Doc) {
         rgbk(16, &[("Decode", "[1 0 1 0 1 0]")]),
     ];
     for (i, k) in row_b.iter().enumerate() {
-        put(&mut pg, d, k, (20 + i as u32 * STEP, 140), (32, 24), 4);
+        put(
+            &mut pg,
+            d,
+            k,
+            (20 + i as u32 * CELL_W, 20 + CELL_H),
+            (32, 24),
+            SCALE,
+        );
     }
     let cs = format!("[/Indexed /DeviceRGB 15 <{}>]", palette_hex(16));
     put(
@@ -208,7 +248,7 @@ fn decode_arrays(d: &mut Doc) {
             bpc: 4,
             extra: &[("Decode", "[15 0]")],
         },
-        (20 + STEP, 260),
+        (20 + CELL_W, 260),
         (32, 24),
         4,
     );
@@ -225,8 +265,8 @@ fn decode_arrays(d: &mut Doc) {
             d,
             &e,
             &samples(32, 24, 1, 1),
-            (20 + (2 + i as u32) * STEP, 260),
-            (128, 96),
+            (20 + (2 + i as u32) * CELL_W, 20 + 2 * CELL_H),
+            DRAWN,
         );
     }
     let cmyk = Kind {
@@ -235,7 +275,14 @@ fn decode_arrays(d: &mut Doc) {
         bpc: 8,
         extra: &[("Decode", "[1 0 1 0 1 0 1 0]")],
     };
-    put(&mut pg, d, &cmyk, (20 + 4 * STEP, 260), (32, 24), 4);
+    put(
+        &mut pg,
+        d,
+        &cmyk,
+        (20 + 4 * CELL_W, 20 + 2 * CELL_H),
+        (32, 24),
+        SCALE,
+    );
     pg.finish(d);
 }
 
@@ -262,9 +309,10 @@ fn preblended(w: usize, h: usize, matte: [u32; 3], alpha: &[u8]) -> Vec<u8> {
 }
 
 fn masks(d: &mut Doc) {
-    let mut pg = Page::new(750, 500);
-    background(&mut pg, 750, 500);
-    let at = |col: u32, row: u32| (20 + col * STEP, 20 + row * 120);
+    let (page_w, page_h) = (20 + 5 * CELL_W, 20 + 4 * CELL_H);
+    let mut pg = Page::new(page_w, page_h);
+    background(&mut pg, page_w, page_h);
+    let at = |col: u32, row: u32| (20 + col * CELL_W, 20 + row * CELL_H);
     // Row 0: stencil masks and colour-key masks.
     for (i, (dec, fill)) in [("[0 1]", "0.8 0.1 0.1"), ("[1 0]", "0.1 0.2 0.9")]
         .into_iter()
@@ -275,7 +323,7 @@ fn masks(d: &mut Doc) {
             .with("ImageMask", "true")
             .with("BitsPerComponent", "1")
             .with("Decode", dec);
-        pg.place(d, &e, &samples(32, 24, 1, 1), at(i as u32, 0), (128, 96));
+        pg.place(d, &e, &samples(32, 24, 1, 1), at(i as u32, 0), DRAWN);
     }
     put(
         &mut pg,
@@ -349,7 +397,7 @@ fn masks(d: &mut Doc) {
             bpc: 8,
             extra: &[("Mask", &mref)],
         };
-        put(&mut pg, d, &k, at(i as u32, 1), (32, 24), 4);
+        put(&mut pg, d, &k, at(i as u32, 1), (32, 24), SCALE);
     }
     // Row 2: soft masks (same size, smaller, larger, inverted by /Decode, on grey).
     let smask = |d: &mut Doc, w: usize, h: usize, decode: bool| {
@@ -385,7 +433,7 @@ fn masks(d: &mut Doc) {
             bpc: 8,
             extra: &[("SMask", &mref)],
         };
-        put(&mut pg, d, &k, at(i as u32, 2), (32, 24), 4);
+        put(&mut pg, d, &k, at(i as u32, 2), (32, 24), SCALE);
     }
     // Row 3: /Matte. The samples are pre-blended against the matte colour; a correct reader
     // undoes that, so these should look like the soft-mask row, not like a halo.
@@ -417,7 +465,7 @@ fn masks(d: &mut Doc) {
             &e,
             &preblended(32, 24, matte, &alpha),
             at(i as u32, 3),
-            (128, 96),
+            DRAWN,
         );
     }
     pg.finish(d);
@@ -425,7 +473,7 @@ fn masks(d: &mut Doc) {
 
 fn jpeg_variants(d: &mut Doc) {
     const N: usize = 64;
-    let mut pg = Page::new(750, 330);
+    let mut pg = Page::new(20 + 5 * CELL_W, 20 + 2 * CELL_W);
     let planes: Vec<Vec<u8>> = (0..4).map(|c| plane8(N, N, c)).collect();
     let ycc: Vec<(u8, u8, u8)> = (0..N * N)
         .map(|i| jpeg::rgb_to_ycc(planes[0][i], planes[1][i], planes[2][i]))
@@ -464,8 +512,8 @@ fn jpeg_variants(d: &mut Doc) {
         }
         e
     };
-    let at = |col: u32, row: u32| (20 + col * STEP, 20 + row * 150);
-    let size = (128, 128);
+    let at = |col: u32, row: u32| (20 + col * CELL_W, 20 + row * CELL_W);
+    let size = (64 * 6, 64 * 6);
     let gray_plane = vec![planes[2].clone()];
     let rgb_planes = vec![planes[0].clone(), planes[1].clone(), planes[2].clone()];
     let ycc_planes = vec![y.clone(), cb.clone(), cr.clone()];
@@ -587,10 +635,16 @@ fn filters(d: &mut Doc) {
         rgb(base()).with("Filter", "[/ASCII85Decode /RunLengthDecode]"),
         ascii85(&run_length(&raw)),
     ));
-    let mut pg = Page::new(750, 520);
+    let mut pg = Page::new(20 + 4 * CELL_W, 20 + 4 * (16 * 16 + 24));
     for (i, (e, data)) in items.iter().enumerate() {
         let (col, row) = (i as u32 % 4, i as u32 / 4);
-        pg.place(d, e, data, (20 + col * 180, 20 + row * 120), (144, 96));
+        pg.place(
+            d,
+            e,
+            data,
+            (20 + col * CELL_W, 20 + row * (16 * 16 + 24)),
+            (24 * 16, 16 * 16),
+        );
     }
     pg.finish(d);
 }
@@ -604,7 +658,7 @@ fn inline_image(pg: &mut Page, at: (u32, u32), size: (u32, u32), dict: &str, dat
 }
 
 fn inline(d: &mut Doc) {
-    let mut pg = Page::new(750, 380);
+    let mut pg = Page::new(20 + 5 * CELL_W, 20 + 3 * CELL_W);
     let rgb16 = samples(16, 16, 3, 8);
     let gray16 = samples(16, 16, 1, 8);
     let bits = samples(16, 16, 1, 1);
@@ -649,8 +703,8 @@ fn inline(d: &mut Doc) {
         let (col, row) = (i as u32 % 5, i as u32 / 5);
         inline_image(
             &mut pg,
-            (20 + col * STEP, 20 + row * 120),
-            (96, 96),
+            (20 + col * CELL_W, 20 + row * CELL_W),
+            (16 * 24, 16 * 24),
             dict,
             data,
         );

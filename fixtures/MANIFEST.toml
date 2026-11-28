@@ -118,10 +118,10 @@ id = "F16"
 file = "F16_render_images.pdf"
 purpose = "every way the renderer has to read an image: depths, decode arrays, masks, JPEG variants, filter chains, inline images, a 20000 x 20000 bilevel image and downscaling"
 pages = 8
-bytes = 185197
+bytes = 187131
 expect = "valid"
 reader_repairs = false
-sha256 = "8df55a9c8b21dafb126ef845bf9135812200f2b630aed7292927c8c7d9447e8b"
+sha256 = "15f9f74c7dc83b0d51bd0ed358d6a5a2877c217e4796dd3e9878eb14dd675148"
 features = ["bpc-1-2-4-8-16", "indexed", "decode-arrays", "stencil-mask", "colour-key-mask", "explicit-mask", "soft-mask", "soft-mask-matte", "soft-mask-other-size", "dct-baseline", "dct-progressive", "dct-adobe-cmyk", "dct-adobe-ycck", "dct-adobe-rgb", "predictors", "lzw-early-change", "run-length", "filter-chains", "inline-images", "huge-bilevel", "downscale"]
 text = []
 
@@ -130,10 +130,10 @@ id = "F17"
 file = "F17_render_ccitt_jbig2.pdf"
 purpose = "CCITT Group 3 and 4 in every parameter combination, and JBIG2 generic, MMR and symbol/text regions with globals"
 pages = 10
-bytes = 56562
+bytes = 19780
 expect = "valid"
 reader_repairs = false
-sha256 = "7b65d98bb8fc90416b2e08b934f72475f3fac3631e24f55267c36d39841450e0"
+sha256 = "149f484c6b340a7387b0de97509b5f9febe883a45b1788bea7516e987a8b16db"
 features = ["ccitt-g4", "ccitt-g3-1d", "ccitt-g3-2d", "ccitt-eol", "ccitt-byte-align", "ccitt-black-is-1", "ccitt-damaged-rows", "ccitt-all-run-lengths", "jbig2-generic-arith", "jbig2-template-0-3", "jbig2-tpgdon", "jbig2-adaptive-pixels", "jbig2-mmr", "jbig2-symbol-text", "jbig2-globals"]
 text = []
 

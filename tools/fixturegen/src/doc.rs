@@ -177,11 +177,10 @@ impl Page {
 
     pub(crate) fn finish(self, d: &mut Doc) {
         let content = d.stream(&Entries::new(), &self.content);
-        let xo: String = self
-            .xo
-            .iter()
-            .map(|(n, o)| format!("/{n} {o} 0 R "))
-            .collect();
+        let xo = self.xo.iter().fold(String::new(), |mut s, (n, o)| {
+            let _ = write!(s, "/{n} {o} 0 R ");
+            s
+        });
         let resources = format!("<< /XObject << {xo}>> >>");
         let media = format!("[0 0 {} {}]", extent(self.w), extent(self.h));
         let contents = format!("{content} 0 R");

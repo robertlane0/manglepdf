@@ -315,10 +315,13 @@ pub fn ccitt_params(
     let Some(parm) = parm else { return p };
     let Some(d) = parm.as_dict() else { return p };
     if let Some(k) = d.get("K").and_then(Object::as_i64) {
-        p.variant = if k < 0 {
-            CcittVariant::G4
-        } else {
-            CcittVariant::G3_1D
+        // ISO 32000-1 Table 11: negative is pure two-dimensional (Group 4), zero is Group 3
+        // one-dimensional, and positive is Group 3 mixed: a one-dimensional line, then up to
+        // `k - 1` coded against the line above, with a tag bit after each EOL saying which.
+        p.variant = match k.cmp(&0) {
+            std::cmp::Ordering::Less => CcittVariant::G4,
+            std::cmp::Ordering::Equal => CcittVariant::G3_1D,
+            std::cmp::Ordering::Greater => CcittVariant::G3_2D,
         };
     }
     if let Some(e) = d.get("EndOfBlock").and_then(Object::as_bool) {
@@ -593,5 +596,24 @@ mod tests {
         assert_eq!(p.predictor, 15);
         assert_eq!(p.columns, 10);
         assert_eq!(p.colors, 1);
+    }
+
+    #[test]
+    fn k_picks_the_ccitt_variant_the_way_the_specification_says() {
+        // A positive K was read as one-dimensional, so every mixed Group 3 stream decoded as
+        // nonsense; the decoder behind it was right and was never reached.
+        let mut d = Dict::new();
+        d.set("Width", Object::Int(8));
+        d.set("Height", Object::Int(2));
+        let stream = Stream::new(d, Vec::new());
+        let with_k = |k: i64| {
+            let mut parms = Dict::new();
+            parms.set("K", Object::Int(k));
+            ccitt_params(None, Some(&Object::Dict(parms)), &stream).variant
+        };
+        assert_eq!(with_k(-1), CcittVariant::G4);
+        assert_eq!(with_k(0), CcittVariant::G3_1D);
+        assert_eq!(with_k(1), CcittVariant::G3_2D);
+        assert_eq!(with_k(4), CcittVariant::G3_2D);
     }
 }
