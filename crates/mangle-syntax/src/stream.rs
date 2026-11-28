@@ -58,8 +58,12 @@ pub fn decode_stream(stream: &Stream) -> Decoded {
     // Image and colour-space filters do not go through the generic chain.
     let filters = stream.filters();
     let parms = stream.decode_parms();
-    // Filters were applied in the order they are listed, so decoding runs backwards.
-    for (i, name) in filters.iter().enumerate().rev() {
+    // The array is in *decode* order: the first filter listed is the first a reader applies
+    // (ISO 32000-1 7.4.1). `[/ASCII85Decode /FlateDecode]`, the common real-world chain, is
+    // ASCII85 armour around a Flate stream, and reading it the other way round asks Flate to
+    // inflate text. An image filter ends the chain: when the walk reaches one, everything
+    // before it has been applied and what is left is what the codec reads.
+    for (i, name) in filters.iter().enumerate() {
         if is_image_filter_name(name) {
             // Everything below an image filter is image samples (or, for a chain like
             // `/ASCII85Decode /DCTDecode`, the bytes the image codec itself wants).
@@ -465,30 +469,63 @@ mod tests {
         assert!(d.notes.is_empty() || !d.complete);
     }
 
-    #[test]
-    fn filter_chain_order_matters() {
-        // The data was ASCIIHex encoded, then Flate compressed: `/Filter` lists the
-        // filters in the order they were *applied*, so decoding runs backwards.
-        let data = b"chain order".to_vec();
+    fn hex_of(data: &[u8]) -> Vec<u8> {
         let mut hex = String::new();
-        for b in &data {
+        for b in data {
             hex.push(char::from_digit(u32::from(b >> 4), 16).unwrap_or('0'));
             hex.push(char::from_digit(u32::from(b & 0xf), 16).unwrap_or('0'));
         }
         hex.push('>');
-        let ch = mangle_filters::deflate(hex.as_bytes(), mangle_filters::DeflateLevel::Default);
+        hex.into_bytes()
+    }
+
+    fn chained(filters: &[&str], raw: Vec<u8>) -> Stream {
         let mut d = Dict::new();
         d.set(
             "Filter",
-            Object::Array(vec![
-                Object::name("ASCIIHexDecode"),
-                Object::name("FlateDecode"),
-            ]),
+            Object::Array(filters.iter().map(|f| Object::name(f)).collect()),
         );
-        let s = Stream::new(d, ch);
-        let out = decode_stream(&s);
+        Stream::new(d, raw)
+    }
+
+    #[test]
+    fn a_filter_array_is_applied_in_the_order_it_is_listed() {
+        // `/Filter` is in decode order (ISO 32000-1 7.4.1): `[/ASCIIHexDecode /FlateDecode]`
+        // is hex armour around a Flate stream, so the hex comes off first. This is how
+        // producers write it, and how every reader reads it; the other order asks Flate to
+        // inflate text.
+        let plain = b"chain order".to_vec();
+        let flate = mangle_filters::deflate(&plain, mangle_filters::DeflateLevel::Default);
+        let out = decode_stream(&chained(&["ASCIIHexDecode", "FlateDecode"], hex_of(&flate)));
         assert!(out.complete, "{:?}", out.notes);
-        assert_eq!(out.data, data);
+        assert_eq!(out.data, plain);
+        // And the reverse chain is a different stream: Flate outside, hex inside.
+        let hex_inside =
+            mangle_filters::deflate(&hex_of(&plain), mangle_filters::DeflateLevel::Default);
+        let out = decode_stream(&chained(&["FlateDecode", "ASCIIHexDecode"], hex_inside));
+        assert!(out.complete, "{:?}", out.notes);
+        assert_eq!(out.data, plain);
+    }
+
+    #[test]
+    fn flate_then_run_length_decodes_flate_first() {
+        // The chain behind a 20000 x 20000 bilevel fixture: compress the run-length data.
+        let plain: Vec<u8> = (0..4000u32).map(|i| (i / 40) as u8).collect();
+        let runs = mangle_filters::run_length_encode(&plain);
+        let packed = mangle_filters::deflate(&runs, mangle_filters::DeflateLevel::Default);
+        let out = decode_stream(&chained(&["FlateDecode", "RunLengthDecode"], packed));
+        assert!(out.complete, "{:?}", out.notes);
+        assert_eq!(out.data, plain);
+    }
+
+    #[test]
+    fn an_image_codec_after_armour_is_handed_the_unarmoured_bytes() {
+        // `[/ASCIIHexDecode /DCTDecode]`: the hex comes off, and the walk stops at the codec,
+        // which is decoded elsewhere. Run the other way round the codec would be handed hex.
+        let payload = vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+        let out = decode_stream(&chained(&["ASCIIHexDecode", "DCTDecode"], hex_of(&payload)));
+        assert_eq!(out.data, payload);
+        assert!(out.complete, "{:?}", out.notes);
     }
 
     #[test]

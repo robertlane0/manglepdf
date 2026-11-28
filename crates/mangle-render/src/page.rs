@@ -672,7 +672,9 @@ fn paint_records_at(
             span.start
         ));
     }
-    let mut lookup = |name: &str, in_resources: &Resources| image_for(name, in_resources, doc);
+    let mut lookup = |name: &str, in_resources: &Resources, target: Option<(f64, f64)>| {
+        image_for(name, in_resources, doc, target)
+    };
     let mut shade_lookup =
         |name: &str, in_resources: &Resources| shading_for(name, in_resources, doc);
     let mut font_lookup =
@@ -1370,6 +1372,7 @@ fn image_for(
     name: &str,
     resources: &Resources,
     doc: &Document,
+    target: Option<(f64, f64)>,
 ) -> Result<(Raster, Vec<String>), String> {
     let Some(object) = resources.xobjects.get(name).cloned() else {
         return Err(format!(
@@ -1382,7 +1385,7 @@ fn image_for(
     };
     let resolver = colour_space_resolver(resources, doc);
     let mut notes = Vec::new();
-    let raster = image::decode(&stream, &resolver, &mut notes).ok_or_else(|| {
+    let raster = image::decode_for(&stream, &resolver, &mut notes, target).ok_or_else(|| {
         if notes.is_empty() {
             format!("the image `/{name}` could not be decoded")
         } else {
@@ -1725,7 +1728,11 @@ type FontLookup<'a> = &'a mut dyn FnMut(&str, &Resources) -> Result<FontProgram,
 /// An image lookup: an XObject name to the samples it names.
 ///
 /// For the same reason as the other two, and with the same shape.
-type ImageLookup<'a> = &'a mut dyn FnMut(&str, &Resources) -> Result<(Raster, Vec<String>), String>;
+type ImageLookup<'a> = &'a mut dyn FnMut(
+    &str,
+    &Resources,
+    Option<(f64, f64)>,
+) -> Result<(Raster, Vec<String>), String>;
 
 /// A rectangle carried through the page placement, as a device-space rectangle.
 ///
@@ -1980,18 +1987,29 @@ fn draw_mark(
         Mark::Image {
             name, fill, data, ..
         } => {
+            // How large the picture will be on the device, which is what lets a scan far larger
+            // than the page be read at the size the page shows it.
+            let footprint = Some((
+                to_device.a.hypot(to_device.b),
+                to_device.c.hypot(to_device.d),
+            ));
             let decoded = match name.as_deref() {
                 // An XObject that is neither an image nor a form never reaches here: the
                 // interpreter reports it by name rather than recording a mark for it, because a
                 // mark is a claim that something was drawn.
-                Some(name) => images(name, resources),
+                Some(name) => images(name, resources, footprint),
                 // An inline image's samples are in the content stream, which the interpreter
                 // carries out on the mark as a stream whose keys are already in their long form.
                 None => match data.as_ref() {
                     Some(inline_stream) => {
                         let resolver = colour_space_resolver(resources, doc);
                         let mut inline_notes = Vec::new();
-                        match image::decode(inline_stream, &resolver, &mut inline_notes) {
+                        match image::decode_for(
+                            inline_stream,
+                            &resolver,
+                            &mut inline_notes,
+                            footprint,
+                        ) {
                             Some(raster) => Ok((raster, inline_notes)),
                             None => Err(if inline_notes.is_empty() {
                                 "an inline image could not be decoded".into()

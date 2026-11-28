@@ -95,9 +95,11 @@ fn a_mask_above_the_bound_does_not_grow_the_address_space() {
         .output()
         .expect("the child runs");
     let child = String::from_utf8_lossy(&out.stdout);
+    // The harness prints `test <name> ... ` without a newline before the child's own output,
+    // so the report is found anywhere in a line rather than at its start.
     let grew = child
         .lines()
-        .find_map(|l| l.strip_prefix("CHILD grew "))
+        .find_map(|l| l.split_once("CHILD grew ").map(|(_, rest)| rest))
         .and_then(|v| v.split_whitespace().next())
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or_else(|| panic!("the child said nothing about its growth:\n{child}"));

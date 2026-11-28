@@ -19,13 +19,14 @@
 //! * **`/ImageMask`** is a stencil, not a picture. One bit per sample, zero paints and one
 //!   does not, and the colour comes from the graphics state rather than from the data.
 //! * **`/SMask`** is a *separate* image whose luminance is this one's alpha. It is not
-//!   blended with the colour, and it is **required to have the same `/Width` and `/Height`**
-//!   as the image it masks — one mask sample per image sample. "Usually a different size" is
-//!   the wrong reading and it is a dangerous one: a mask much larger than its image samples to
-//!   a constant, and a constant alpha paints the picture solid, which looks like a rendering
-//!   and is a lie about transparency. See [`decode_soft_mask`].
+//!   blended with the colour, and it **need not be the size of the image it masks**: it is
+//!   mapped onto the image's unit square as the image is (ISO 32000-1 11.6.5.3), so it is
+//!   sampled by position and not by index. A coarse mask over a fine picture and a
+//!   high-resolution mask over a tiny one are both ordinary. See [`decode_soft_mask`].
 //! * **`/Interpolate`** decides what happens when the image is scaled up. Without it a
-//!   photograph becomes a mosaic of whole pixels, which is what the file asked for.
+//!   photograph becomes a mosaic of whole pixels, which is what the file asked for. Scaled
+//!   *down*, an image is averaged whatever it says: the alternative is to keep one pixel in
+//!   four and throw the rest away.
 //!
 //! ## What is not here
 //!
@@ -42,9 +43,23 @@
 //! work: nothing has to be resampled into an axis-aligned buffer first, and a square at
 //! forty-five degrees comes out the right shape rather than a staircase.
 //!
+//! ## Reading an image at the size the page shows it
+//!
+//! [`decode_for`] is told how large the picture will be on the device, and reads it at about
+//! that size: integer box factors bring it down without going below the target, each reduced
+//! row is made from a few source rows converted and averaged on the spot (colour weighted by
+//! alpha, so a transparent pixel tints nothing), and a bilevel scan is reduced by *counting
+//! set bits* and never expanded at all. A scan far larger than the page therefore costs the
+//! memory of the page, not of the scan, and what is drawn from it is the average of the pixels
+//! it covers. What is left, a ratio under two, is finished by a bilinear read when drawn.
+//!
 //! ## How big an image is allowed to be
 //!
-//! [`MAX_IMAGE_PIXELS`] is asked of the **dictionary**, before anything is decoded, because a
+//! Two bounds, because pixels and memory are different things. [`MAX_IMAGE_PIXELS`] is the most
+//! an image may *produce*, at the size it is returned, and [`MAX_SAMPLE_BYTES`] the most packed
+//! sample bytes it may *carry*: a 20000 by 20000 one-bit scan is 400 million pixels and 50 MB,
+//! and only the first number is a reason to refuse it at full size. Both are asked of the
+//! **dictionary**, before anything is decoded, because a
 //! declared size above the bound is a refusal rather than a warning — and because asking it
 //! afterwards is asking it too late. The size a file *declares* is what its samples will be
 //! read at, and a file that declares an enormous image can attach a filter chain to it: a
@@ -64,8 +79,10 @@ use mangle_syntax::stream::decode_stream;
 use crate::fill::FillColour;
 use crate::{BlendMode, Device, Rect, over_blend};
 
-/// The most pixels an image may have. A page can ask for an image larger than memory, and
-/// the answer has to be a refusal rather than an allocation failure.
+/// The most pixels a decoded image may have at the size it is returned. A page can ask for an
+/// image larger than memory, and the answer has to be a refusal rather than an allocation
+/// failure; an image stored larger than this is read reduced to the size it is shown (see
+/// [`decode_for`]) and refused only when no reduction brings it within the bound.
 pub const MAX_IMAGE_PIXELS: usize = 64 * 1024 * 1024;
 
 /// Does a picture of this shape exceed the bound?
@@ -78,6 +95,56 @@ pub const MAX_IMAGE_PIXELS: usize = 64 * 1024 * 1024;
 #[must_use]
 fn exceeds_bound(width: usize, height: usize) -> bool {
     width.saturating_mul(height) > MAX_IMAGE_PIXELS
+}
+
+/// The most bytes of packed samples an image may carry.
+///
+/// Pixels are the wrong thing to count. A 20000 by 20000 one-bit scan is four hundred million
+/// pixels and fifty megabytes, and what does not fit is the expansion to four bytes a pixel,
+/// which a reduced decode never makes. What has to be bounded is what is actually held.
+pub const MAX_SAMPLE_BYTES: usize = 256 * 1024 * 1024;
+
+/// The integer box factors that bring an image down to about the size it is drawn at, and no
+/// further: the result is never smaller than the target, so what is left to a smooth
+/// resample is a ratio under two.
+///
+/// `target` is the image's footprint on the device in pixels, which the page knows at the
+/// point it draws. Without one nothing is reduced.
+fn reduction(width: usize, height: usize, target: Option<(f64, f64)>) -> (usize, usize) {
+    let factor = |size: usize, shown: f64| -> usize {
+        if !shown.is_finite() || shown <= 0.0 {
+            return 1;
+        }
+        ((size as f64 / shown.max(1.0)).floor() as usize).clamp(1, size.max(1))
+    };
+    match target {
+        Some((w, h)) => (factor(width, w), factor(height, h)),
+        None => (1, 1),
+    }
+}
+
+/// How an image of this shape is read: the reduction it is read with, or the reason it
+/// cannot be. `bytes` is what its packed samples occupy.
+fn plan(
+    width: usize,
+    height: usize,
+    bytes: usize,
+    target: Option<(f64, f64)>,
+) -> Result<(usize, usize), String> {
+    if bytes > MAX_SAMPLE_BYTES {
+        return Err(format!(
+            "an image of {width} by {height} pixels holds {bytes} bytes of samples, above the \
+             {MAX_SAMPLE_BYTES} this reads, and was not drawn"
+        ));
+    }
+    let (fx, fy) = reduction(width, height, target);
+    if exceeds_bound(width.div_ceil(fx), height.div_ceil(fy)) {
+        return Err(format!(
+            "an image of {width} by {height} pixels is above the {MAX_IMAGE_PIXELS} this \
+             draws and was not drawn"
+        ));
+    }
+    Ok((fx, fy))
 }
 
 /// A decoded image, ready to place.
@@ -365,15 +432,15 @@ fn read_space(
             };
             let count = high.saturating_add(1).min(MAX_IMAGE_PIXELS);
             // Convert each `base_components`-byte entry through the base colour space.
-            let converted = to_rgba(
-                &bytes,
-                &base,
-                count,
-                1,
-                SampleRange::declared(8),
-                base_components,
-                &[],
-            );
+            let converted = to_rgba(&Picture {
+                samples: &bytes,
+                space: &base,
+                width: count,
+                height: 1,
+                range: SampleRange::declared(8),
+                components: base_components,
+                key_ranges: &[],
+            });
             let mut palette = Vec::with_capacity(count);
             for rgba in converted.chunks_exact(4) {
                 palette.push([
@@ -698,27 +765,37 @@ pub fn decode(
     resolve: &dyn Fn(&Object) -> Option<Object>,
     notes: &mut Vec<String>,
 ) -> Option<Raster> {
-    decode_role(stream, resolve, notes, Role::Picture)
+    decode_for(stream, resolve, notes, None)
+}
+
+/// Decode an image for a page that will show it `target` device pixels wide and high.
+///
+/// An image shown smaller than it is stored is reduced as it is read, by whole-pixel box
+/// averaging, so a scan far larger than the page costs the memory of the page and not of the
+/// scan, and what is drawn from it is the average of the pixels it covers and not one of
+/// them. `None` reads it at full size, which is what an export wants.
+#[must_use]
+pub fn decode_for(
+    stream: &Stream,
+    resolve: &dyn Fn(&Object) -> Option<Object>,
+    notes: &mut Vec<String>,
+    target: Option<(f64, f64)>,
+) -> Option<Raster> {
+    decode_role(stream, resolve, notes, Role::Picture, target)
 }
 
 /// Decode an `/SMask`: the separate image whose luminance is another one's alpha.
 ///
-/// A mask is required to have the **same** width and height as the image it masks, and both
-/// facts are checked here — before the mask's stream is decoded at all, so a file cannot name
-/// a mask of any size it likes and have us allocate for it.
+/// A mask need not be the size of the image it masks. It is mapped onto the image's unit
+/// square exactly as the image is, so a coarse mask over a fine picture, or the other way
+/// round, is ordinary and is sampled by position and not by index. What is checked is what
+/// makes a mask unusable rather than unusual, each with its own note, because a page that
+/// loses its transparency deserves to be told which fault it was:
 ///
-/// Four things are refused, each with its own note, because they are four different faults
-/// and a page that loses its transparency deserves to be told which one it was:
-///
-/// * a mask above [`MAX_IMAGE_PIXELS`], which is the one that is about memory rather than
-///   about meaning — this file's mask is 34862 by 4332 pixels, and asking its filter chain for
-///   the bytes of a mask that size is how a page from the internet asks for a quarter of a
-///   gigabyte;
-/// * a mask whose size disagrees with the image's, which is damaged or hostile and cannot be
-///   sampled per image sample at all;
+/// * a mask too large to hold, which is about memory and not about meaning;
 /// * a mask that decoded short, whose missing samples would become an invented alpha;
-/// * and a mask carrying a `/SMask` of its own, which is not a thing and is where an unbounded
-///   recursion would start.
+/// * and a mask carrying a `/SMask` of its own, which is not a thing and is where an
+///   unbounded recursion would start.
 ///
 /// Every one of them leaves the image drawn with its own colours at full alpha. The colours
 /// are real and worth showing; the mask is a claim about transparency that could not be
@@ -726,39 +803,11 @@ pub fn decode(
 #[must_use]
 pub fn decode_soft_mask(
     stream: &Stream,
-    image_width: usize,
-    image_height: usize,
     resolve: &dyn Fn(&Object) -> Option<Object>,
     notes: &mut Vec<String>,
+    target: Option<(f64, f64)>,
 ) -> Option<Raster> {
-    let declared = |key: &str| -> usize {
-        stream
-            .dict
-            .get(key)
-            .and_then(Object::as_i64)
-            .unwrap_or(0)
-            .max(0) as usize
-    };
-    let (mask_w, mask_h) = (declared("Width"), declared("Height"));
-    // A mask that says nothing about its own size is left to `decode_role`, which refuses it
-    // with the note it uses for every picture with no size.
-    if mask_w > 0 && mask_h > 0 {
-        if exceeds_bound(mask_w, mask_h) {
-            notes.push(format!(
-                "a soft mask of {mask_w} by {mask_h} pixels is above the {MAX_IMAGE_PIXELS} \
-                 this draws, and was not decoded"
-            ));
-            return None;
-        }
-        if mask_w != image_width || mask_h != image_height {
-            notes.push(format!(
-                "a soft mask of {mask_w} by {mask_h} pixels does not match the {image_width} by \
-                 {image_height} image it masks, and was not used"
-            ));
-            return None;
-        }
-    }
-    decode_role(stream, resolve, notes, Role::SoftMask)
+    decode_role(stream, resolve, notes, Role::SoftMask, target)
 }
 
 fn decode_role(
@@ -766,8 +815,9 @@ fn decode_role(
     resolve: &dyn Fn(&Object) -> Option<Object>,
     notes: &mut Vec<String>,
     role: Role,
+    target: Option<(f64, f64)>,
 ) -> Option<Raster> {
-    let Some(raster) = decode_samples(stream, resolve, notes, role) else {
+    let Some(raster) = decode_samples(stream, resolve, notes, role, target) else {
         // Whatever the refusal was, the image still has an `/SMask` and a `/Mask` that
         // were never looked at, and saying so is the difference between a gap we can see
         // and a gap we cannot.
@@ -853,6 +903,7 @@ fn decode_samples(
     resolve: &dyn Fn(&Object) -> Option<Object>,
     notes: &mut Vec<String>,
     role: Role,
+    target: Option<(f64, f64)>,
 ) -> Option<Raster> {
     let dict: &Dict = &stream.dict;
     let declared_w = dict.get("Width").and_then(Object::as_i64).unwrap_or(0);
@@ -886,12 +937,18 @@ fn decode_samples(
         .rev()
         .find(|f| matches!(**f, b"DCTDecode" | b"DCT" | b"JPXDecode" | b"JBIG2Decode"))
         .copied();
-    if terminal.is_none() && exceeds_bound(declared_w.max(0) as usize, declared_h.max(0) as usize) {
-        notes.push(format!(
-            "an image of {declared_w} by {declared_h} pixels is above the {MAX_IMAGE_PIXELS} \
-             this draws and was not drawn"
-        ));
-        return None;
+    if terminal.is_none() {
+        // At least one component, so this is a floor on what the samples occupy: enough to
+        // refuse an image that cannot fit before its filters are asked for a byte.
+        let (w, h) = (declared_w.max(0) as usize, declared_h.max(0) as usize);
+        let floor = w
+            .saturating_mul(h)
+            .saturating_mul(declared_bits.max(1))
+            .div_ceil(8);
+        if let Err(note) = plan(w, h, floor, target) {
+            notes.push(note);
+            return None;
+        }
     }
 
     // The filters below an image codec are deliberately left alone, so what comes back is
@@ -1010,13 +1067,18 @@ fn decode_samples(
     // above it is the one that matters — it runs before a single byte is allocated — and this
     // one is here because a codec's header can name a size the dictionary did not, so the
     // answer to "how big is this" is not yet final at the earlier point.
-    if exceeds_bound(width, height) {
-        notes.push(format!(
-            "an image of {width} by {height} pixels is above the {MAX_IMAGE_PIXELS} this \
-             draws and was not drawn"
-        ));
-        return None;
-    }
+    let factors = match plan(
+        width,
+        height,
+        sample_bytes(width, height, space.components(), range),
+        target,
+    ) {
+        Ok(f) => f,
+        Err(note) => {
+            notes.push(note);
+            return None;
+        }
+    };
     // Both numbers are checked because they can come apart, and `/BitsPerComponent 7`
     // under a codec that widened the layout is laid out as eight and worth seven.
     if !matches!(range.layout, 1 | 2 | 4 | 8 | 16) {
@@ -1100,14 +1162,17 @@ fn decode_samples(
     };
     let key_range = key_ranges.first().copied();
 
-    let pixels = to_rgba(
-        &samples,
-        &space,
-        width,
-        height,
-        range,
-        components,
-        &key_ranges,
+    let (pixels, out_width, out_height) = to_rgba_scaled(
+        &Picture {
+            samples: &samples,
+            space: &space,
+            width,
+            height,
+            range,
+            components,
+            key_ranges: &key_ranges,
+        },
+        factors,
     );
     let _ = space.name();
 
@@ -1130,20 +1195,31 @@ fn decode_samples(
                 Object::Stream(s) => Some(s),
                 _ => None,
             })
-            .and_then(|s| decode_soft_mask(&s, width, height, resolve, notes))
+            .and_then(|s| {
+                let before = notes.len();
+                let mask = decode_soft_mask(&s, resolve, notes, target);
+                // A refusal inside the mask's own decode reads as a fact about "an image";
+                // on the page it is a fact about the picture's transparency.
+                for note in notes.iter_mut().skip(before) {
+                    if !note.contains("soft mask") {
+                        *note = format!("the soft mask: {note}");
+                    }
+                }
+                mask
+            })
             .map(Box::new);
         if smask.is_some() {
             smask
         } else if let Some(Object::Stream(mask_stream)) = resolved_mask {
-            decode_role(&mask_stream, resolve, notes, Role::ExplicitMask).map(Box::new)
+            decode_role(&mask_stream, resolve, notes, Role::ExplicitMask, target).map(Box::new)
         } else {
             None
         }
     };
 
     Some(Raster {
-        width,
-        height,
+        width: out_width,
+        height: out_height,
         pixels,
         interpolate: dict
             .get("Interpolate")
@@ -1205,13 +1281,6 @@ fn jpeg(data: &[u8], notes: &mut Vec<String>) -> Option<JpegSamples> {
     }
     let info = probe.info()?;
     let (w, h) = (usize::from(info.width), usize::from(info.height));
-    if exceeds_bound(w, h) {
-        notes.push(format!(
-            "a JPEG image is {w} by {h} pixels, above the {MAX_IMAGE_PIXELS} this draws, \
-             and was not decoded"
-        ));
-        return None;
-    }
     // Ask for the components as stored. For a three-component file that is RGB (the decoder
     // applies the YCbCr transform the file asks for); for CMYK it is the four stored samples
     // untouched. YCCK has no direct conversion to CMYK in the decoder, so it is asked for as
@@ -1228,6 +1297,15 @@ fn jpeg(data: &[u8], notes: &mut Vec<String>) -> Option<JpegSamples> {
             return None;
         }
     };
+    // Asked of the header, before the decoder allocates `width x height x components` from it.
+    let held = w.saturating_mul(h).saturating_mul(out.num_components());
+    if held > MAX_SAMPLE_BYTES {
+        notes.push(format!(
+            "a JPEG image of {w} by {h} pixels would hold {held} bytes, above the \
+             {MAX_SAMPLE_BYTES} this reads, and was not decoded"
+        ));
+        return None;
+    }
     let options = DecoderOptions::default().jpeg_set_out_colorspace(out);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
     let mut pixels = match decoder.decode() {
@@ -1441,23 +1519,218 @@ fn domain_to_rgba(space: &Space, vals: &[f64]) -> (f64, f64, f64, f64) {
     }
 }
 
-/// Turn packed samples into RGBA.
-///
-/// `range` answers the two questions separately: `layout` says which byte a sample is
-/// in, and `value` says what that sample is worth.
-fn to_rgba(
-    samples: &[u8],
-    space: &Space,
+/// An image's samples and everything needed to turn them into colours.
+struct Picture<'a> {
+    samples: &'a [u8],
+    space: &'a Space,
     width: usize,
     height: usize,
     range: SampleRange,
     components: usize,
-    key_ranges: &[[f64; 2]],
-) -> Vec<u8> {
+    key_ranges: &'a [[f64; 2]],
+}
+
+/// Turn packed samples into RGBA, at full size.
+fn to_rgba(p: &Picture<'_>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(p.width.saturating_mul(p.height).saturating_mul(4));
+    to_rgba_rows(p, 0..p.height, &mut out);
+    out
+}
+
+/// Turn packed samples into RGBA, reduced by whole-pixel box averaging.
+///
+/// Each reduced row is made from `fy` source rows converted one reduced row at a time, so
+/// what is ever held is those rows and not the picture. Colour is averaged weighted by alpha,
+/// so a transparent pixel (a colour-key hole, a stencil's unpainted bit) takes no part in the
+/// colour of its neighbours. Returns the pixels and their size.
+fn to_rgba_scaled(p: &Picture<'_>, (fx, fy): (usize, usize)) -> (Vec<u8>, usize, usize) {
+    if (fx, fy) == (1, 1) {
+        return (to_rgba(p), p.width, p.height);
+    }
+    let (rw, rh) = (p.width.div_ceil(fx), p.height.div_ceil(fy));
+    let bilevel = p.components == 1
+        && p.range.value == 1
+        && matches!(p.range.layout, 1 | 8)
+        && p.key_ranges.is_empty()
+        && matches!(p.space, Space::Gray { .. } | Space::Stencil { .. });
+    if bilevel && let Some(pixels) = reduce_bilevel(p, (fx, fy)) {
+        return (pixels, rw, rh);
+    }
+    let gray_bytes = p.components == 1
+        && p.range.value == 8
+        && p.range.layout == 8
+        && p.key_ranges.is_empty()
+        && matches!(p.space, Space::Gray { .. });
+    if gray_bytes && let Some(pixels) = reduce_gray_bytes(p, (fx, fy)) {
+        return (pixels, rw, rh);
+    }
+    let mut out = Vec::with_capacity(rw.saturating_mul(rh).saturating_mul(4));
+    let mut rows = Vec::new();
+    let mut acc = vec![[0u64; 4]; rw];
+    for ry in 0..rh {
+        let (y0, y1) = (ry * fy, ((ry + 1) * fy).min(p.height));
+        rows.clear();
+        to_rgba_rows(p, y0..y1, &mut rows);
+        acc.fill([0; 4]);
+        for line in rows.chunks_exact(p.width.max(1) * 4) {
+            for (x, px) in line.chunks_exact(4).enumerate() {
+                let (Some(slot), [r, g, b, a]) = (acc.get_mut(x / fx), px) else {
+                    continue;
+                };
+                let a = u64::from(*a);
+                slot[0] += u64::from(*r) * a;
+                slot[1] += u64::from(*g) * a;
+                slot[2] += u64::from(*b) * a;
+                slot[3] += a;
+            }
+        }
+        for (rx, slot) in acc.iter().enumerate() {
+            let count = ((y1 - y0) * fx.min(p.width - rx * fx)) as u64;
+            let alpha = slot[3];
+            if alpha == 0 || count == 0 {
+                out.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let round = |sum: u64| ((sum + alpha / 2) / alpha) as u8;
+                out.extend_from_slice(&[
+                    round(slot[0]),
+                    round(slot[1]),
+                    round(slot[2]),
+                    ((alpha + count / 2) / count) as u8,
+                ]);
+            }
+        }
+    }
+    (out, rw, rh)
+}
+
+/// An 8-bit grey picture reduced by averaging its bytes. The decode array is linear, so the
+/// average of the decoded values is the decoded average and no pixel need be converted: what
+/// makes a high-resolution grey soft mask cheap to read at the size it is shown.
+fn reduce_gray_bytes(p: &Picture<'_>, (fx, fy): (usize, usize)) -> Option<Vec<u8>> {
+    let Space::Gray { decode } = p.space else {
+        return None;
+    };
+    let (zero, one) = (decode.first().copied()?, decode.get(1).copied()?);
+    let (rw, rh) = (p.width.div_ceil(fx), p.height.div_ceil(fy));
+    let mut out = Vec::with_capacity(rw.saturating_mul(rh).saturating_mul(4));
+    let mut sums = vec![0u64; rw];
+    for ry in 0..rh {
+        let (y0, y1) = (ry * fy, ((ry + 1) * fy).min(p.height));
+        sums.fill(0);
+        for y in y0..y1 {
+            let row = p
+                .samples
+                .get(y * p.width..(y + 1) * p.width)
+                .unwrap_or_default();
+            for (x, &b) in row.iter().enumerate() {
+                if let Some(sum) = sums.get_mut(x / fx) {
+                    *sum += u64::from(b);
+                }
+            }
+        }
+        for (rx, sum) in sums.iter().enumerate() {
+            let count = ((y1 - y0) * fx.min(p.width - rx * fx)) as f64;
+            let mean = *sum as f64 / count.max(1.0) / 255.0;
+            let value = zero + (one - zero) * mean;
+            let byte = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+            out.extend_from_slice(&[byte, byte, byte, 255]);
+        }
+    }
+    Some(out)
+}
+
+/// How many of the pixels `x0..x1` of a one-bit row are set, counted a byte at a time.
+fn ones_between(row: &[u8], x0: usize, x1: usize) -> u32 {
+    if x0 >= x1 {
+        return 0;
+    }
+    let (first, last) = (x0 / 8, (x1 - 1) / 8);
+    let head = 0xFFu8 >> (x0 % 8);
+    let tail = 0xFFu8 << (7 - (x1 - 1) % 8);
+    let byte = |i: usize| row.get(i).copied().unwrap_or(0);
+    if first == last {
+        return (byte(first) & head & tail).count_ones();
+    }
+    let middle: u32 = row
+        .get(first + 1..last)
+        .unwrap_or_default()
+        .iter()
+        .map(|b| b.count_ones())
+        .sum();
+    (byte(first) & head).count_ones() + (byte(last) & tail).count_ones() + middle
+}
+
+/// A bilevel picture reduced without ever being expanded: the set bits in each block are
+/// counted, and the count is the coverage. This is what lets a 20000 by 20000 scan cost the
+/// fifty megabytes it occupies and nothing like the 1.6 gigabytes of its RGBA.
+///
+/// For a grey image the average is what its two decoded values average to; for a stencil it
+/// is the share of the block that paints.
+fn reduce_bilevel(p: &Picture<'_>, (fx, fy): (usize, usize)) -> Option<Vec<u8>> {
+    let (zero, one, stencil) = match p.space {
+        Space::Gray { decode } => (decode.first().copied()?, decode.get(1).copied()?, false),
+        Space::Stencil { decode } => (
+            f64::from(u8::from(decode.first().copied()? < 0.5)),
+            f64::from(u8::from(decode.get(1).copied()? < 0.5)),
+            true,
+        ),
+        _ => return None,
+    };
+    let packed = p.range.layout == 1;
+    let row_bytes = if packed { p.width.div_ceil(8) } else { p.width };
+    let (rw, rh) = (p.width.div_ceil(fx), p.height.div_ceil(fy));
+    let mut out = Vec::with_capacity(rw.saturating_mul(rh).saturating_mul(4));
+    let mut ones = vec![0u32; rw];
+    for ry in 0..rh {
+        let (y0, y1) = (ry * fy, ((ry + 1) * fy).min(p.height));
+        ones.fill(0);
+        for y in y0..y1 {
+            let row = p
+                .samples
+                .get(y * row_bytes..(y + 1) * row_bytes)
+                .unwrap_or_default();
+            for (rx, n) in ones.iter_mut().enumerate() {
+                let (x0, x1) = (rx * fx, ((rx + 1) * fx).min(p.width));
+                *n += if packed {
+                    ones_between(row, x0, x1)
+                } else {
+                    row.get(x0..x1)
+                        .map_or(0, |s| s.iter().filter(|&&b| b != 0).count() as u32)
+                };
+            }
+        }
+        for (rx, n) in ones.iter().enumerate() {
+            let count = ((y1 - y0) * fx.min(p.width - rx * fx)) as f64;
+            let share = f64::from(*n) / count.max(1.0);
+            let value = zero + (one - zero) * share;
+            let byte = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+            if stencil {
+                out.extend_from_slice(&[0, 0, 0, byte]);
+            } else {
+                out.extend_from_slice(&[byte, byte, byte, 255]);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Turn rows `rows` of packed samples into RGBA, appended to `out`.
+///
+/// `range` answers the two questions separately: `layout` says which byte a sample is
+/// in, and `value` says what that sample is worth.
+fn to_rgba_rows(p: &Picture<'_>, rows: std::ops::Range<usize>, out: &mut Vec<u8>) {
+    let Picture {
+        samples,
+        space,
+        width,
+        range,
+        components,
+        key_ranges,
+        ..
+    } = *p;
     let max = f64::from((1u32 << range.value.min(16)) - 1);
-    let mut out = Vec::with_capacity(width.saturating_mul(height).saturating_mul(4));
     let mut domain_vals = vec![0.0f64; components.max(1)];
-    for y in 0..height {
+    for y in rows {
         for x in 0..width {
             let is_key_masked = !key_ranges.is_empty()
                 && key_ranges.len() >= components
@@ -1538,7 +1811,6 @@ fn to_rgba(
             out.push((a.clamp(0.0, 1.0) * 255.0).round() as u8);
         }
     }
-    out
 }
 
 impl Raster {
@@ -1549,11 +1821,19 @@ impl Raster {
     /// means and what a photograph upscaled without it looks like.
     #[must_use]
     pub fn sample(&self, u: f64, v: f64) -> [u8; 4] {
+        self.sample_with(u, v, self.interpolate)
+    }
+
+    /// As [`Raster::sample`], with the choice of nearest or bilinear made by the caller: a
+    /// picture being drawn smaller than it is stored is smoothed whatever `/Interpolate`
+    /// says, because the alternative is to throw most of its pixels away.
+    #[must_use]
+    pub fn sample_with(&self, u: f64, v: f64, smooth: bool) -> [u8; 4] {
         if self.width == 0 || self.height == 0 {
             return [0, 0, 0, 0];
         }
         let (u, v) = (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
-        if !self.interpolate {
+        if !smooth {
             let x = (u * self.width as f64).floor().max(0.0) as usize;
             let y = (v * self.height as f64).floor().max(0.0) as usize;
             return self.at(x, y);
@@ -1609,11 +1889,14 @@ impl Raster {
     }
 
     /// The alpha the soft or explicit mask gives this fractional sample, or 1.0.
-    fn mask_alpha(&self, u: f64, v: f64) -> f64 {
+    fn mask_alpha(&self, u: f64, v: f64, smooth: bool) -> f64 {
         let Some(mask) = &self.soft_mask else {
             return 1.0;
         };
-        let [r, g, b, a] = mask.sample(u, v);
+        // A mask of another size than the picture is resampled to it, which has to be smooth
+        // to look like a mask and not like a mosaic.
+        let differs = mask.width != self.width || mask.height != self.height;
+        let [r, g, b, a] = mask.sample_with(u, v, smooth || differs || mask.interpolate);
         if mask.is_stencil {
             f64::from(a) / 255.0
         } else {
@@ -1723,6 +2006,15 @@ pub fn draw_blended(
         None
     };
     let const_alpha = alpha.clamp(0.0, 1.0);
+    // A picture stored larger than it is drawn is smoothed, whatever `/Interpolate` says. It
+    // has already been brought within a factor of two of its footprint by whole-pixel
+    // averaging, and a bilinear read of what is left is what finishes the job. At 1:1 and
+    // when enlarged the file's own choice stands.
+    let footprint_w = (matrix.a.powi(2) + matrix.b.powi(2)).sqrt();
+    let footprint_h = (matrix.c.powi(2) + matrix.d.powi(2)).sqrt();
+    let smooth = raster.interpolate
+        || raster.width as f64 > footprint_w * 1.02
+        || raster.height as f64 > footprint_h * 1.02;
     // `rows` is consumed by the outer loop and `columns` by the inner one, and a range is
     // not `Copy`; the clone is two words and is clearer than restructuring the walk.
     for y in rows.clone() {
@@ -1731,7 +2023,7 @@ pub fn draw_blended(
             if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                 continue;
             }
-            let mut px = raster.sample(u, v);
+            let mut px = raster.sample_with(u, v, smooth);
             // A stencil's painting bits take the graphics state's colour and its other bits
             // leave the paper alone. `to_rgba` gave the first an alpha of 255 and the second
             // an alpha of 0, so the alpha is what says which is which — painting the bits
@@ -1753,7 +2045,7 @@ pub fn draw_blended(
                 (f64::from(px[3]) / 255.0) * const_alpha
             };
             // The soft mask multiplies whatever alpha the samples had.
-            src_a *= raster.mask_alpha(u, v);
+            src_a *= raster.mask_alpha(u, v, smooth);
             // And the clip does the same, for the same reason and with the same result at
             // the edge: a clip that is a region antialiases rather than steps.
             if let Some(share) = device.clip_coverage(x, y) {
@@ -1800,6 +2092,27 @@ mod tests {
     )]
 
     use super::*;
+
+    /// `to_rgba` over the pieces a test has to hand, in the order the tests were written.
+    fn to_rgba_args(
+        samples: &[u8],
+        space: &Space,
+        width: usize,
+        height: usize,
+        range: SampleRange,
+        components: usize,
+        key_ranges: &[[f64; 2]],
+    ) -> Vec<u8> {
+        to_rgba(&Picture {
+            samples,
+            space,
+            width,
+            height,
+            range,
+            components,
+            key_ranges,
+        })
+    }
     use mangle_content::Rgba;
 
     fn grey_image(w: usize, h: usize, data: Vec<u8>, bits: usize) -> Stream {
@@ -2218,7 +2531,7 @@ mod tests {
     fn the_damage_verdict_does_not_apply_to_a_soft_mask() {
         let mask = truncated_fax_image(8, 4);
         let mut notes = Vec::new();
-        let _ = decode_soft_mask(&mask, 8, 4, &|o| Some(o.clone()), &mut notes);
+        let _ = decode_soft_mask(&mask, &|o| Some(o.clone()), &mut notes, None);
         assert!(
             !said(&notes).contains("did not decode cleanly"),
             "a mask is not refused for this: {notes:?}"
@@ -2264,7 +2577,7 @@ mod tests {
         let gray = Space::Gray { decode: [0.0, 1.0] };
         // Laid out a byte apiece and worth one bit, which is what a fax image is: the
         // samples are zero and one and zero means black.
-        let pixels = to_rgba(
+        let pixels = to_rgba_args(
             &[0, 1],
             &gray,
             2,
@@ -2294,7 +2607,7 @@ mod tests {
     #[test]
     fn the_same_bytes_normalised_over_255_are_the_black_page_they_were() {
         let gray = Space::Gray { decode: [0.0, 1.0] };
-        let pixels = to_rgba(&[0, 1], &gray, 2, 1, SampleRange::declared(8), 1, &[]);
+        let pixels = to_rgba_args(&[0, 1], &gray, 2, 1, SampleRange::declared(8), 1, &[]);
         assert_eq!(&pixels[..4], &[0, 0, 0, 255]);
         assert_eq!(
             &pixels[4..8],
@@ -2309,7 +2622,7 @@ mod tests {
     #[test]
     fn a_full_byte_in_a_one_bit_range_is_still_white() {
         let gray = Space::Gray { decode: [0.0, 1.0] };
-        let pixels = to_rgba(
+        let pixels = to_rgba_args(
             &[255, 0, 255],
             &gray,
             3,
@@ -2337,7 +2650,7 @@ mod tests {
     fn the_same_bytes_read_as_a_packed_bit_stream_are_unchanged() {
         let gray = Space::Gray { decode: [0.0, 1.0] };
         let bytes = [0b1010_1010u8, 0b0101_0101];
-        let packed = to_rgba(&bytes, &gray, 13, 1, SampleRange::declared(1), 1, &[]);
+        let packed = to_rgba_args(&bytes, &gray, 13, 1, SampleRange::declared(1), 1, &[]);
         let grey = row_of(&decode_ok(&grey_image(13, 1, bytes.to_vec(), 1)).0);
         for (x, got) in packed.chunks_exact(4).enumerate() {
             assert_eq!(got[0], grey[x], "column {x} of thirteen");
@@ -3252,11 +3565,11 @@ mod tests {
         assert_eq!(soft.at(0, 0)[0], 255, "the mask's first row is white");
         assert_eq!(soft.at(0, 1)[0], 0, "and its second is black");
         assert!(
-            (raster.mask_alpha(0.5, 0.25) - 1.0).abs() < 1e-9,
+            (raster.mask_alpha(0.5, 0.25, false) - 1.0).abs() < 1e-9,
             "opaque above"
         );
         assert!(
-            (raster.mask_alpha(0.5, 0.75) - 0.0).abs() < 1e-9,
+            (raster.mask_alpha(0.5, 0.75, false) - 0.0).abs() < 1e-9,
             "not drawn below"
         );
 
@@ -3298,7 +3611,7 @@ mod tests {
             key_range: None,
             is_stencil: false,
         };
-        let alpha = raster.mask_alpha(0.5, 0.5);
+        let alpha = raster.mask_alpha(0.5, 0.5, false);
         assert!(
             (alpha - 128.0 / 255.0).abs() < 1e-9,
             "half grey is half opaque, and it is per image sample rather than per device pixel"
@@ -3318,7 +3631,7 @@ mod tests {
             key_range: None,
             is_stencil: false,
         };
-        assert_eq!(raster.mask_alpha(0.5, 0.5), 1.0);
+        assert_eq!(raster.mask_alpha(0.5, 0.5, false), 1.0);
     }
 
     /// The defect, as it was found: a 2 by 2 image whose `/SMask` is 34862 by 4332.
@@ -3348,19 +3661,263 @@ mod tests {
         assert_eq!(raster.at(1, 1), [255, 255, 255, 255], "drawn, and opaque");
     }
 
-    /// The same fact for a mask that is merely the wrong size, which is damaged rather than
-    /// hostile.
+    /// A mask of another size than its image is not a fault. It is mapped onto the image's unit
+    /// square as the image is, so it is sampled by position: refusing it threw away the
+    /// transparency of every picture whose producer chose a mask resolution of its own.
     #[test]
-    fn a_mask_that_does_not_match_its_image_is_reported() {
-        let mask = soft_mask(3, 2, vec![0, 0, 0, 0, 0, 0], 8);
-        let image = with_mask(2, 2, vec![0; 24], 8, &mask);
+    fn a_mask_of_another_size_than_its_image_is_used_by_position() {
+        // Three wide and two high over a two by two image: the top row of the mask is white,
+        // so the top of the picture is opaque, and the bottom row is black, so it is clear.
+        let mask = soft_mask(3, 2, vec![255, 255, 255, 0, 0, 0], 8);
+        let image = with_mask(2, 2, vec![0; 12], 8, &mask);
         let mut notes = Vec::new();
         let raster = decode(&image, &|o| Some(o.clone()), &mut notes).expect("the image decodes");
-        assert!(raster.soft_mask.is_none());
+        assert!(raster.soft_mask.is_some(), "{notes:?}");
+        assert!(!said(&notes).contains("does not match"), "{notes:?}");
+        assert!((raster.mask_alpha(0.5, 0.25, false) - 1.0).abs() < 1e-9);
+        assert!(raster.mask_alpha(0.5, 0.75, false).abs() < 1e-9);
+    }
+
+    /// The corpus file's shape: a 2 by 2 picture under a mask 17431 times its width. Refused
+    /// by the bound when nothing says how big it will be drawn, because holding it at full
+    /// size is what the bound exists to prevent; read at the size the page shows it, and used,
+    /// when something does, because a high-resolution mask over a tiny picture is how a
+    /// soft-edged shape is drawn.
+    #[test]
+    fn a_mask_far_larger_than_its_image_is_used_at_the_size_it_is_shown() {
+        let (w, h) = (40_000usize, 2_000usize);
+        let row = w.div_ceil(8);
+        let mut data = vec![0xFFu8; row * (h / 2)]; // top half ones: white, opaque
+        data.extend(vec![0u8; row * (h / 2)]); // bottom half zeros: black, clear
+        let mask = soft_mask(w, h, data, 1);
+        let image = with_mask(2, 2, vec![255; 12], 8, &mask);
+        let mut notes = Vec::new();
+        let plain = decode(&image, &|o| Some(o.clone()), &mut notes).expect("the image decodes");
+        assert!(plain.soft_mask.is_none(), "{notes:?}");
+        let said_plain = said(&notes);
         assert!(
-            said(&notes).contains("does not match"),
-            "a mask of a different size is reported: {notes:?}"
+            said_plain.contains("soft mask")
+                && said_plain.contains("40000")
+                && said_plain.contains("above the"),
+            "{said_plain:?}"
         );
+        notes.clear();
+        let shown = decode_for(
+            &image,
+            &|o| Some(o.clone()),
+            &mut notes,
+            Some((100.0, 100.0)),
+        )
+        .expect("the image decodes");
+        let reduced = shown
+            .soft_mask
+            .as_ref()
+            .expect("the mask is used when it can be reduced");
+        assert_eq!((reduced.width, reduced.height), (100, 100), "{notes:?}");
+        assert!((shown.mask_alpha(0.5, 0.25, false) - 1.0).abs() < 0.02);
+        assert!(shown.mask_alpha(0.5, 0.75, false) < 0.02);
+    }
+
+    fn picture<'a>(
+        samples: &'a [u8],
+        space: &'a Space,
+        (width, height): (usize, usize),
+        range: SampleRange,
+        components: usize,
+    ) -> Picture<'a> {
+        Picture {
+            samples,
+            space,
+            width,
+            height,
+            range,
+            components,
+            key_ranges: &[],
+        }
+    }
+
+    #[test]
+    fn ones_in_a_span_are_counted_across_byte_boundaries() {
+        let row = [0b1010_1010u8, 0xFF, 0b0000_0001];
+        assert_eq!(ones_between(&row, 0, 8), 4);
+        assert_eq!(
+            ones_between(&row, 3, 13),
+            2 + 5,
+            "the tail of one byte and the head of the next"
+        );
+        assert_eq!(ones_between(&row, 2, 5), 2, "inside a single byte");
+        assert_eq!(ones_between(&row, 16, 24), 1);
+        assert_eq!(ones_between(&row, 5, 5), 0, "an empty span");
+        assert_eq!(ones_between(&row, 20, 40), 1, "past the end counts nothing");
+    }
+
+    #[test]
+    fn the_bilevel_reduction_is_the_coverage_of_each_block_and_agrees_with_the_general_path() {
+        // 11 by 5: a partial last block in each direction and a partial last byte, reduced 4 by 2.
+        let (w, h) = (11usize, 5usize);
+        let bits: Vec<u8> = (0..w * h)
+            .map(|i| u8::from((i * 7 + i / 3) % 3 != 0))
+            .collect();
+        let mut packed = Vec::new();
+        for row in bits.chunks(w) {
+            let mut bytes = vec![0u8; w.div_ceil(8)];
+            for (x, &b) in row.iter().enumerate() {
+                if b == 1 {
+                    bytes[x / 8] |= 0x80 >> (x % 8);
+                }
+            }
+            packed.extend(bytes);
+        }
+        let gray = Space::Gray { decode: [0.0, 1.0] };
+        let fast = to_rgba_scaled(
+            &picture(&packed, &gray, (w, h), SampleRange::declared(1), 1),
+            (4, 2),
+        );
+        // The same picture as RGB triples, which takes the general pixel-by-pixel path.
+        let rgb = Space::Rgb {
+            decode: [0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+        };
+        let triples: Vec<u8> = bits.iter().flat_map(|&b| [b * 255; 3]).collect();
+        let slow = to_rgba_scaled(
+            &picture(&triples, &rgb, (w, h), SampleRange::declared(8), 3),
+            (4, 2),
+        );
+        assert_eq!((fast.1, fast.2, slow.1, slow.2), (3, 3, 3, 3));
+        for (f, s) in fast.0.iter().zip(&slow.0) {
+            assert!(
+                f.abs_diff(*s) <= 1,
+                "fast {:?} against general {:?}",
+                fast.0,
+                slow.0
+            );
+        }
+    }
+
+    #[test]
+    fn one_pixel_stripes_average_to_the_middle_grey_whatever_the_ratio() {
+        // The case a renderer that keeps one pixel in four gets wrong: alternating columns
+        // come out solid black or solid white depending on which pixel it keeps. Half of every
+        // block is white, so every reduced pixel is the middle grey. No oracle is needed to
+        // know this: it is what "the average of the pixels it covers" means.
+        let (w, h) = (64usize, 8usize);
+        let packed = vec![0b1010_1010u8; w / 8 * h];
+        let gray = Space::Gray { decode: [0.0, 1.0] };
+        let (pixels, rw, rh) = to_rgba_scaled(
+            &picture(&packed, &gray, (w, h), SampleRange::declared(1), 1),
+            (4, 2),
+        );
+        assert_eq!((rw, rh), (16, 4));
+        assert!(
+            pixels
+                .chunks_exact(4)
+                .all(|p| p[0].abs_diff(128) <= 1 && p[3] == 255),
+            "{pixels:?}"
+        );
+    }
+
+    #[test]
+    fn a_grey_byte_picture_reduces_by_averaging_and_honours_its_decode_array() {
+        let (w, h) = (4usize, 2usize);
+        let bytes = [0u8, 0, 255, 255, 0, 0, 255, 255];
+        let normal = Space::Gray { decode: [0.0, 1.0] };
+        let (px, rw, rh) = to_rgba_scaled(
+            &picture(&bytes, &normal, (w, h), SampleRange::declared(8), 1),
+            (2, 2),
+        );
+        assert_eq!((rw, rh), (2, 1));
+        assert_eq!(px, vec![0, 0, 0, 255, 255, 255, 255, 255]);
+        let inverted = Space::Gray { decode: [1.0, 0.0] };
+        let (px, _, _) = to_rgba_scaled(
+            &picture(&bytes, &inverted, (w, h), SampleRange::declared(8), 1),
+            (2, 2),
+        );
+        assert_eq!(px, vec![255, 255, 255, 255, 0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_transparent_pixel_takes_no_part_in_the_colour_of_its_neighbours() {
+        // Two pixels, the second keyed out. Reduced to one, the colour is the first's and half
+        // the alpha is gone; averaged without weighting by alpha it would be purple.
+        let rgb = Space::Rgb {
+            decode: [0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+        };
+        let key = [[0.0, 0.0], [0.0, 0.0], [255.0, 255.0]];
+        let samples = [255u8, 0, 0, 0, 0, 255];
+        let (px, rw, rh) = to_rgba_scaled(
+            &Picture {
+                samples: &samples,
+                space: &rgb,
+                width: 2,
+                height: 1,
+                range: SampleRange::declared(8),
+                components: 3,
+                key_ranges: &key,
+            },
+            (2, 1),
+        );
+        assert_eq!((rw, rh), (1, 1));
+        assert_eq!(px, vec![255, 0, 0, 128]);
+    }
+
+    #[test]
+    fn the_reduction_stops_at_the_size_the_page_shows() {
+        assert_eq!(reduction(1000, 1000, Some((300.0, 300.0))), (3, 3));
+        assert_eq!(reduction(1000, 600, Some((1000.0, 100.0))), (1, 6));
+        assert_eq!(reduction(1000, 1000, None), (1, 1));
+        assert_eq!(reduction(1000, 1000, Some((f64::NAN, 0.0))), (1, 1));
+        assert_eq!(
+            reduction(1000, 1000, Some((2000.0, 2000.0))),
+            (1, 1),
+            "never enlarged"
+        );
+        assert_eq!(
+            reduction(1000, 1000, Some((0.3, 0.3))),
+            (1000, 1000),
+            "a speck is a pixel"
+        );
+    }
+
+    #[test]
+    fn a_huge_bilevel_scan_is_read_at_page_size_and_an_impossible_one_is_refused_unread() {
+        // 40000 by 2000 one-bit: eighty million pixels in ten megabytes. Refused at full size
+        // by the pixel bound, read at 400 by 20 when that is what the page shows.
+        let (w, h) = (40_000usize, 2_000usize);
+        let row = w.div_ceil(8);
+        let mut data = vec![0u8; row * h];
+        for line in data.chunks_mut(row) {
+            for b in &mut line[row / 2..] {
+                *b = 0xFF;
+            }
+        }
+        let image = soft_mask(w, h, data, 1);
+        let mut notes = Vec::new();
+        assert!(decode(&image, &|o| Some(o.clone()), &mut notes).is_none());
+        assert!(said(&notes).contains("above the"), "{notes:?}");
+        notes.clear();
+        let r = decode_for(
+            &image,
+            &|o| Some(o.clone()),
+            &mut notes,
+            Some((400.0, 20.0)),
+        )
+        .expect("read at the size it is shown");
+        assert_eq!((r.width, r.height), (400, 20));
+        assert_eq!(r.at(10, 10)[0], 0, "the left half is black");
+        assert_eq!(r.at(390, 10)[0], 255, "the right half is white");
+        // Five gigabytes of samples cannot be held however they are reduced, and the
+        // refusal comes from the declared size, before any stream is asked for a byte.
+        let impossible = soft_mask(200_000, 200_000, Vec::new(), 1);
+        notes.clear();
+        assert!(
+            decode_for(
+                &impossible,
+                &|o| Some(o.clone()),
+                &mut notes,
+                Some((10.0, 10.0))
+            )
+            .is_none()
+        );
+        assert!(said(&notes).contains("bytes of samples"), "{notes:?}");
     }
 
     /// The bound is a boundary, and one pixel over is on the other side of it.
@@ -3375,7 +3932,7 @@ mod tests {
         // Exactly at the bound: 8192 by 8192 samples.
         let at_bound = soft_mask(8192, 8192, vec![0; 32], 8);
         let mut notes = Vec::new();
-        let _ = decode_soft_mask(&at_bound, 8192, 8192, &|o| Some(o.clone()), &mut notes);
+        let _ = decode_soft_mask(&at_bound, &|o| Some(o.clone()), &mut notes, None);
         assert!(
             !said(&notes).contains("above the"),
             "a mask of exactly {MAX_IMAGE_PIXELS} samples is within the bound, so the bound \
@@ -3386,7 +3943,7 @@ mod tests {
         let over = soft_mask(34862, 4332, vec![0; 32], 8);
         notes.clear();
         assert!(
-            decode_soft_mask(&over, 34862, 4332, &|o| Some(o.clone()), &mut notes).is_none(),
+            decode_soft_mask(&over, &|o| Some(o.clone()), &mut notes, None).is_none(),
             "151 million samples is over the bound whatever the image is"
         );
         assert!(
