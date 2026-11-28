@@ -36,6 +36,7 @@
 )]
 #![warn(missing_debug_implementations)]
 
+pub mod cmyk;
 pub mod function;
 pub mod interp;
 pub mod matrix;
@@ -47,6 +48,7 @@ use std::sync::Arc;
 
 use mangle_font::metrics::{CidWidths, Declared, DeclaredWidths};
 
+pub use cmyk::cmyk_to_rgb;
 pub use function::Function;
 pub use interp::{
     BBox, FillRule, Mark, PageContent, Record, bbox_of, bounds_of, form_bbox, form_matrix, run,

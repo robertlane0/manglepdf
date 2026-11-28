@@ -2590,7 +2590,8 @@ mod tests {
         // four, so a conversion that guessed the width would drop or pad the colour.
         for (n, operands, want) in [
             (1i64, "0.25", (0.25, 0.25, 0.25)),
-            (4i64, "0 1 1 0", (1.0, 0.0, 0.0)),
+            // Magenta and yellow: red, as Adobe draws it (237, 28, 36), not the saturated one.
+            (4i64, "0 1 1 0", (237.0 / 255.0, 28.0 / 255.0, 36.0 / 255.0)),
         ] {
             let alternate = if n == 1 { "DeviceGray" } else { "DeviceCMYK" };
             let content = format!("/CS0 cs {operands} sc 0 0 1 1 re f");

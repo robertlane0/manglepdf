@@ -689,12 +689,12 @@ impl Colour {
                 let [c, m, y, k] = self.components.get(..4)? else {
                     return None;
                 };
-                // The subtractive form: each component removes light, so full ink is
-                // zero rather than one.
+                // Ink, not light, and drawn the way Adobe's products draw it: see `cmyk`.
+                let [red, green, blue] = crate::cmyk::cmyk_to_rgb(*c, *m, *y, *k);
                 Some(Rgba {
-                    r: (1.0 - c.clamp(0.0, 1.0)) * (1.0 - k.clamp(0.0, 1.0)),
-                    g: (1.0 - m.clamp(0.0, 1.0)) * (1.0 - k.clamp(0.0, 1.0)),
-                    b: (1.0 - y.clamp(0.0, 1.0)) * (1.0 - k.clamp(0.0, 1.0)),
+                    r: red,
+                    g: green,
+                    b: blue,
                     a: 1.0,
                 })
             }
@@ -2066,22 +2066,40 @@ mod tests {
 
     #[test]
     fn cmyk_ink_applies_on_top_of_the_cyan() {
-        // A cyan with half black: (1 - 1)(1 - 0.5) = 0 in red, and half in green and
-        // blue.
-        let mut c = Colour::black();
-        c.set(
-            ColourSpace {
-                name: "DeviceCMYK".into(),
-                colorant: None,
-                icc: None,
-                tint: None,
-            },
-            &[1.0, 0.0, 0.0, 0.5],
+        // A cyan with half black is darker than the cyan alone in every channel, and is still
+        // cyan: red is its weakest. The numbers are pinned in `cmyk`, against what poppler
+        // draws; this checks that the colour state reaches that conversion.
+        let convert = |ink: &[f64]| {
+            let mut c = Colour::black();
+            c.set(
+                ColourSpace {
+                    name: "DeviceCMYK".into(),
+                    colorant: None,
+                    icc: None,
+                    tint: None,
+                },
+                ink,
+            );
+            c.to_rgba(None).expect("cmyk converts")
+        };
+        let (plain, dark) = (
+            convert(&[1.0, 0.0, 0.0, 0.0]),
+            convert(&[1.0, 0.0, 0.0, 0.5]),
         );
-        let rgba = c.to_rgba(None).expect("cmyk converts");
-        assert!(rgba.r.abs() < 1e-9, "cyan removes all the red");
-        assert!((rgba.g - 0.5).abs() < 1e-9, "half black halves the rest");
-        assert!((rgba.b - 0.5).abs() < 1e-9);
+        assert!(
+            dark.r <= plain.r && dark.g < plain.g && dark.b < plain.b,
+            "black darkens"
+        );
+        assert!(
+            dark.r < dark.g && dark.r < dark.b,
+            "cyan removes red: {dark:?}"
+        );
+        let [r, g, b] = crate::cmyk::cmyk_to_rgb(1.0, 0.0, 0.0, 0.5);
+        assert_eq!(
+            (dark.r, dark.g, dark.b),
+            (r, g, b),
+            "through the shared conversion"
+        );
     }
 
     // ── A separation or a device-N colour ───────────────────────────────────────────
@@ -2587,12 +2605,15 @@ mod tests {
             },
             &[0.0, 1.0, 1.0, 0.5],
         );
+        // The one space whose numbers changed on purpose (docs/decisions/0008): it now goes
+        // through the shared Adobe-like conversion, whose values `cmyk` pins against poppler.
+        let [cr, cg, cb] = crate::cmyk::cmyk_to_rgb(0.0, 1.0, 1.0, 0.5);
         assert_eq!(
             cmyk.to_rgba(None).expect("cmyk"),
             Rgba {
-                r: 0.5,
-                g: 0.0,
-                b: 0.0,
+                r: cr,
+                g: cg,
+                b: cb,
                 a: 1.0
             }
         );

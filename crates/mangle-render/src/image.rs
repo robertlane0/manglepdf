@@ -1365,17 +1365,10 @@ fn domain_to_rgba(space: &Space, vals: &[f64]) -> (f64, f64, f64, f64) {
             (r, g, bl, 1.0)
         }
         Space::Cmyk { .. } => {
-            // Subtractive: each component removes light, and black removes all of it.
-            let c = vals.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
-            let m = vals.get(1).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-            let y = vals.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-            let k = vals.get(3).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-            (
-                (1.0 - c) * (1.0 - k),
-                (1.0 - m) * (1.0 - k),
-                (1.0 - y) * (1.0 - k),
-                1.0,
-            )
+            // Ink, not light, and drawn the way Adobe's products draw it: see `mangle_content::cmyk`.
+            let ink = |i: usize| vals.get(i).copied().unwrap_or(0.0);
+            let [r, g, b] = mangle_content::cmyk_to_rgb(ink(0), ink(1), ink(2), ink(3));
+            (r, g, b, 1.0)
         }
         Space::Lab {
             white_point, range, ..
@@ -2117,10 +2110,16 @@ mod tests {
         dict.set("BitsPerComponent", Object::Int(8));
         dict.set("ColorSpace", Object::name("DeviceCMYK"));
         let (raster, _) = decode_ok(&Stream::new(dict, vec![255, 0, 0, 0]));
-        assert_eq!(
-            raster.pixels,
-            vec![0, 255, 255, 255],
-            "full cyan removes the red and leaves green and blue"
+        // Full cyan as Adobe draws it: no red, and green and blue only partly there. It is not
+        // (0, 255, 255), which no press can print (docs/decisions/0008-cmyk-conversion.md).
+        let p = &raster.pixels;
+        assert!(
+            p.len() == 4
+                && p[0] == 0
+                && p[1].abs_diff(174) <= 1
+                && p[2].abs_diff(239) <= 1
+                && p[3] == 255,
+            "full cyan removes the red and leaves green and blue, partly: {p:?}"
         );
     }
 
@@ -2387,14 +2386,20 @@ mod tests {
         // the two readings exactly.
         let (raster, notes) = decode_ok(&icc_image(4, Some("DeviceCMYK"), vec![255, 0, 0, 0]));
         assert!(notes.is_empty(), "{notes:?}");
-        assert_eq!(raster.at(0, 0)[..3], [0, 255, 255], "subtractive: cyan");
+        let is_cyan =
+            |rgb: &[u8]| rgb[0] == 0 && rgb[1].abs_diff(174) <= 1 && rgb[2].abs_diff(239) <= 1;
+        assert!(
+            is_cyan(&raster.at(0, 0)[..3]),
+            "subtractive: cyan, got {:?}",
+            raster.at(0, 0)
+        );
 
         // And with a `/N` that contradicts the alternate, the alternate still wins.
         let (raster, _) = decode_ok(&icc_image(3, Some("DeviceCMYK"), vec![255, 0, 0]));
-        assert_eq!(
-            raster.at(0, 0)[..3],
-            [0, 255, 255],
-            "the alternate is what the producer said the data is"
+        assert!(
+            is_cyan(&raster.at(0, 0)[..3]),
+            "the alternate is what the producer said the data is, got {:?}",
+            raster.at(0, 0)
         );
 
         // A one-component profile is grey whether it says so or is merely counted as one.
@@ -2448,10 +2453,10 @@ mod tests {
         // With no alternate the count is still enough to read the samples, which is what
         // an image does where a colour cannot.
         let (raster, _) = decode_ok(&icc_image(4, None, vec![255, 0, 0, 0]));
-        assert_eq!(
-            raster.at(0, 0)[..3],
-            [0, 255, 255],
-            "the /N fallback still works"
+        assert!(
+            is_cyan(&raster.at(0, 0)[..3]),
+            "the /N fallback still works, got {:?}",
+            raster.at(0, 0)
         );
         let (raster, _) = decode_ok(&icc_image(1, None, vec![128]));
         let got = raster.at(0, 0);

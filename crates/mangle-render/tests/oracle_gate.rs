@@ -33,6 +33,7 @@
     clippy::panic,
     clippy::indexing_slicing,
     clippy::float_cmp,
+    clippy::many_single_char_names,
     clippy::too_many_lines
 )]
 
@@ -55,7 +56,10 @@ fn in_gate(name: &str) -> bool {
         return false;
     };
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    matches!(digits.parse::<u32>(), Ok(12..=22 | 31)) && name.ends_with(".pdf")
+    let is_pdf = Path::new(name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    matches!(digits.parse::<u32>(), Ok(12..=22 | 31)) && is_pdf
 }
 
 /// Pages below the bar today: (fixture id, 1-based page, why).

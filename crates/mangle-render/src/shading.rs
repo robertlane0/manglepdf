@@ -241,16 +241,13 @@ impl Shading {
                 values.get(2).copied()?.clamp(0.0, 1.0),
             ]),
             4 => {
-                // Subtractive, and the components are ink rather than light.
-                let c = values.first().copied()?.clamp(0.0, 1.0);
-                let m = values.get(1).copied()?.clamp(0.0, 1.0);
-                let y = values.get(2).copied()?.clamp(0.0, 1.0);
-                let k = values.get(3).copied()?.clamp(0.0, 1.0);
-                Some([
-                    (1.0 - c) * (1.0 - k),
-                    (1.0 - m) * (1.0 - k),
-                    (1.0 - y) * (1.0 - k),
-                ])
+                // Ink rather than light, drawn the way Adobe's products draw it.
+                Some(mangle_content::cmyk_to_rgb(
+                    values.first().copied()?,
+                    values.get(1).copied()?,
+                    values.get(2).copied()?,
+                    values.get(3).copied()?,
+                ))
             }
             _ => None,
         }
@@ -1131,8 +1128,8 @@ mod tests {
         let at = |t: f64| s.colour_at(t).unwrap_or([-1.0; 3]);
         let end = at(1.0);
         assert!(
-            close(end[0], 0.0) && close(end[1], 1.0) && close(end[2], 1.0),
-            "full cyan at the end, got {end:?}"
+            close(end[0], 0.0) && close(end[1], 173.5 / 255.0) && close(end[2], 239.0 / 255.0),
+            "full cyan at the end, as Adobe draws it (0, 174, 239), got {end:?}"
         );
     }
 
