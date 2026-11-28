@@ -165,6 +165,10 @@ pub struct Raster {
     pub key_range: Option<[f64; 2]>,
     /// Whether these samples are a stencil, in which case the fill colour paints.
     pub is_stencil: bool,
+    /// The `/Matte` of the soft mask, as RGB: the colour the samples were pre-blended against
+    /// where the mask is not fully opaque. A reader undoes the blend, `c = m + (c' - m) / a`,
+    /// or the picture has a dark or coloured fringe wherever its edge is soft.
+    pub matte: Option<[f64; 3]>,
 }
 
 /// How an image's stored samples become colours.
@@ -1176,6 +1180,7 @@ fn decode_samples(
     );
     let _ = space.name();
 
+    let mut matte = None;
     let soft_mask = if role != Role::Picture {
         // A mask's own `/SMask` is not followed. A soft mask's luminance *is* its alpha, so a mask
         // under a mask is a claim the specification does not make, and following it would make the
@@ -1188,13 +1193,17 @@ fn decode_samples(
         }
         None
     } else {
-        let smask = dict
+        let smask_stream = dict
             .get("SMask")
             .and_then(|o| resolve(o).or_else(|| Some(o.clone())))
             .and_then(|o| match o {
                 Object::Stream(s) => Some(s),
                 _ => None,
-            })
+            });
+        matte = smask_stream
+            .as_ref()
+            .and_then(|s| matte_rgb(&s.dict, &space));
+        let smask = smask_stream
             .and_then(|s| {
                 let before = notes.len();
                 let mask = decode_soft_mask(&s, resolve, notes, target);
@@ -1228,6 +1237,7 @@ fn decode_samples(
         soft_mask,
         key_range,
         is_stencil,
+        matte,
     })
 }
 
@@ -1714,6 +1724,34 @@ fn reduce_bilevel(p: &Picture<'_>, (fx, fy): (usize, usize)) -> Option<Vec<u8>> 
     Some(out)
 }
 
+/// A soft mask's `/Matte` as RGB. It is written in the colour space of the image it belongs to,
+/// one number per component, and is ignored unless it has exactly that many.
+fn matte_rgb(mask_dict: &Dict, space: &Space) -> Option<[f64; 3]> {
+    let Object::Array(items) = mask_dict.get("Matte")? else {
+        return None;
+    };
+    let values: Vec<f64> = items.iter().filter_map(Object::as_f64).collect();
+    if values.len() != space.components() || values.len() != items.len() {
+        return None;
+    }
+    let (r, g, b, _) = domain_to_rgba(space, &values);
+    Some([r, g, b])
+}
+
+/// Undo the pre-blend a soft mask's `/Matte` describes. The stored sample is
+/// `m + alpha * (c - m)`, so the colour is `m + (stored - m) / alpha`: at half alpha a matte
+/// of black would otherwise leave every edge half as bright as it should be.
+fn unmatte(px: &mut [u8; 4], matte: [f64; 3], alpha: f64) {
+    if alpha <= 0.0 {
+        return;
+    }
+    for (channel, m) in px.iter_mut().take(3).zip(matte) {
+        let stored = f64::from(*channel) / 255.0;
+        let restored = m + (stored - m) / alpha;
+        *channel = (restored.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+}
+
 /// Turn rows `rows` of packed samples into RGBA, appended to `out`.
 ///
 /// `range` answers the two questions separately: `layout` says which byte a sample is
@@ -2044,8 +2082,13 @@ pub fn draw_blended(
             } else {
                 (f64::from(px[3]) / 255.0) * const_alpha
             };
-            // The soft mask multiplies whatever alpha the samples had.
-            src_a *= raster.mask_alpha(u, v, smooth);
+            // The soft mask multiplies whatever alpha the samples had, and where it has a matte
+            // the colours it multiplies were blended against that matte and are restored.
+            let mask_a = raster.mask_alpha(u, v, smooth);
+            src_a *= mask_a;
+            if let Some(matte) = raster.matte {
+                unmatte(&mut px, matte, mask_a);
+            }
             // And the clip does the same, for the same reason and with the same result at
             // the edge: a clip that is a region antialiases rather than steps.
             if let Some(share) = device.clip_coverage(x, y) {
@@ -3444,6 +3487,7 @@ mod tests {
             soft_mask: None,
             key_range: None,
             is_stencil: false,
+            matte: None,
         };
         assert_eq!(raster.sample(0.1, 0.1)[0], 0, "the top-left pixel");
         assert_eq!(raster.sample(0.9, 0.1)[0], 255, "the top-right pixel");
@@ -3459,6 +3503,7 @@ mod tests {
             soft_mask: None,
             key_range: None,
             is_stencil: false,
+            matte: None,
         };
         // Halfway between the two pixels' centres.
         let mid = raster.sample(0.5, 0.5);
@@ -3479,6 +3524,7 @@ mod tests {
             soft_mask: None,
             key_range: None,
             is_stencil: false,
+            matte: None,
         };
         assert_eq!(raster.sample(-1.0, -1.0)[0], 0);
         assert_eq!(raster.sample(2.0, 2.0)[0], 0);
@@ -3494,6 +3540,7 @@ mod tests {
             soft_mask: None,
             key_range: None,
             is_stencil: false,
+            matte: None,
         };
         assert_eq!(raster.sample(0.5, 0.5), [0, 0, 0, 0]);
     }
@@ -3607,9 +3654,11 @@ mod tests {
                 soft_mask: None,
                 key_range: None,
                 is_stencil: false,
+                matte: None,
             })),
             key_range: None,
             is_stencil: false,
+            matte: None,
         };
         let alpha = raster.mask_alpha(0.5, 0.5, false);
         assert!(
@@ -3630,6 +3679,7 @@ mod tests {
             soft_mask: None,
             key_range: None,
             is_stencil: false,
+            matte: None,
         };
         assert_eq!(raster.mask_alpha(0.5, 0.5, false), 1.0);
     }
@@ -4148,6 +4198,7 @@ mod tests {
             soft_mask: None,
             key_range: None,
             is_stencil: false,
+            matte: None,
         }
     }
 
@@ -4398,6 +4449,52 @@ mod tests {
         assert!(
             cyan[0] < cyan[1] && cyan[0] < cyan[2],
             "read as CMYK, not as RGB: {cyan:?}"
+        );
+    }
+
+    #[test]
+    fn a_matte_is_undone_so_a_soft_edge_has_no_fringe() {
+        // Colour (1.0, 0.0, 0.5) blended against the matte (0.2, 0.4, 0.9) at half alpha is
+        // stored as (0.6, 0.2, 0.7); restoring it must give the colour back.
+        let mut px = [153, 51, 179, 255];
+        unmatte(&mut px, [0.2, 0.4, 0.9], 0.5);
+        assert!(
+            px[0].abs_diff(255) <= 1 && px[1] == 0 && px[2].abs_diff(128) <= 1,
+            "{px:?}"
+        );
+        // At zero alpha there is nothing to restore and nothing is divided by.
+        let mut clear = [10, 20, 30, 255];
+        unmatte(&mut clear, [0.2, 0.4, 0.9], 0.0);
+        assert_eq!(clear, [10, 20, 30, 255]);
+        // At full alpha the matte has no part in the colour.
+        let mut solid = [10, 20, 30, 255];
+        unmatte(&mut solid, [0.2, 0.4, 0.9], 1.0);
+        assert_eq!(solid, [10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn a_matte_is_read_in_the_images_own_colour_space_and_ignored_when_it_does_not_fit() {
+        let with_matte = |matte: Vec<f64>| {
+            let mut mask = soft_mask(1, 1, vec![128], 8);
+            mask.dict.set(
+                "Matte",
+                Object::Array(matte.into_iter().map(Object::Real).collect()),
+            );
+            let image = with_mask(1, 1, vec![153, 51, 179], 8, &mask);
+            let mut notes = Vec::new();
+            decode(&image, &|o| Some(o.clone()), &mut notes)
+                .expect("decodes")
+                .matte
+        };
+        let rgb = with_matte(vec![0.2, 0.4, 0.9]).expect("an RGB matte for an RGB image");
+        assert!(
+            (rgb[0] - 0.2).abs() < 1e-9
+                && (rgb[1] - 0.4).abs() < 1e-9
+                && (rgb[2] - 0.9).abs() < 1e-9
+        );
+        assert!(
+            with_matte(vec![0.5, 0.5]).is_none(),
+            "two numbers do not fit three components"
         );
     }
 }

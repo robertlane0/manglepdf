@@ -65,33 +65,86 @@ pub fn unpredict(data: &[u8], p: &PredictorParams) -> Partial {
     }
 }
 
-/// TIFF predictor 2: horizontal differencing, always 8-bit components.
-fn tiff_unpredict(data: &[u8], p: &PredictorParams) -> FilterResult<Vec<u8>> {
-    if p.bpc != 8 {
+/// Read sample `index` of a row of `bpc`-bit samples packed most significant bit first.
+fn sample_at(row: &[u8], index: usize, bpc: usize) -> Option<u32> {
+    let bit = index.checked_mul(bpc)?;
+    let byte = *row.get(bit / 8)?;
+    Some(match bpc {
+        16 => u32::from(u16::from_be_bytes([byte, *row.get(bit / 8 + 1)?])),
+        8 => u32::from(byte),
+        _ => u32::from(byte >> (8 - bpc - bit % 8)) & ((1 << bpc) - 1),
+    })
+}
+
+/// Write sample `index` of a row of `bpc`-bit samples; the value is taken modulo `2^bpc`.
+fn set_sample(row: &mut [u8], index: usize, bpc: usize, value: u32) -> Option<()> {
+    let bit = index.checked_mul(bpc)?;
+    let at = bit / 8;
+    match bpc {
+        16 => {
+            let [hi, lo] = (value as u16).to_be_bytes();
+            *row.get_mut(at)? = hi;
+            *row.get_mut(at + 1)? = lo;
+        }
+        8 => *row.get_mut(at)? = value as u8,
+        _ => {
+            let shift = 8 - bpc - bit % 8;
+            let mask = ((1u8 << bpc) - 1) << shift;
+            let byte = row.get_mut(at)?;
+            *byte = (*byte & !mask) | (((value as u8) << shift) & mask);
+        }
+    }
+    Some(())
+}
+
+/// Apply TIFF predictor 2 in one direction to every row: each sample is combined with the one
+/// `colors` samples to its left. Decoding adds, left to right, so every sample is added to
+/// one already restored; encoding subtracts, right to left, so every sample is subtracted from
+/// one not yet changed.
+fn tiff_rows(data: &[u8], p: &PredictorParams, decode: bool) -> FilterResult<Vec<u8>> {
+    let bpc = usize::from(p.bpc);
+    if !matches!(bpc, 1 | 2 | 4 | 8 | 16) {
         return Err(FilterError::BadParameters {
             filter: "Predictor",
-            reason: format!("TIFF predictor 2 needs 8 bits per component, got {}", p.bpc),
+            reason: format!(
+                "TIFF predictor 2 needs 1, 2, 4, 8 or 16 bits per component, got {bpc}"
+            ),
         });
     }
+    let colors = usize::from(p.colors.max(1));
+    let row_bytes = row_length(p);
+    let mask = (1u32 << bpc) - 1;
     let mut out = data.to_vec();
-    let bpp = bytes_per_pixel(p);
-    let row = row_length(p);
-    if bpp == 0 {
-        return Ok(out);
-    }
-    for r in (0..out.len()).step_by(row.max(1)) {
-        let row_end = (r + row).min(out.len());
-        if row_end <= r + bpp {
-            continue;
-        }
-        for i in (r + bpp)..row_end {
-            let prev = out.get(i - bpp).copied().unwrap_or(0);
-            if let Some(cur) = out.get_mut(i) {
-                *cur = cur.wrapping_add(prev);
-            }
+    for row in out.chunks_mut(row_bytes.max(1)) {
+        // A final row may be short; only the samples that are wholly there are touched.
+        let samples = (row.len() * 8 / bpc).min(colors * usize::from(p.columns.max(1)));
+        let order: Vec<usize> = if decode {
+            (colors..samples).collect()
+        } else {
+            (colors..samples).rev().collect()
+        };
+        for s in order {
+            let (Some(cur), Some(prev)) = (sample_at(row, s, bpc), sample_at(row, s - colors, bpc))
+            else {
+                continue;
+            };
+            let value = if decode {
+                cur.wrapping_add(prev)
+            } else {
+                cur.wrapping_sub(prev)
+            } & mask;
+            set_sample(row, s, bpc, value);
         }
     }
     Ok(out)
+}
+
+/// TIFF predictor 2: horizontal differencing, at any of the depths the specification allows
+/// (1, 2, 4, 8 and 16 bits per component). Sixteen-bit samples are differenced as whole
+/// 16-bit values, so a carry crosses from the low byte to the high one: adding bytes
+/// independently, as is right at 8 bits, is wrong there.
+fn tiff_unpredict(data: &[u8], p: &PredictorParams) -> FilterResult<Vec<u8>> {
+    tiff_rows(data, p, true)
 }
 
 /// PNG predictors: each row is preceded by a filter-type byte.
@@ -219,21 +272,7 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
 pub fn predict(data: &[u8], p: &PredictorParams) -> FilterResult<Vec<u8>> {
     match p.predictor {
         0 | 1 => Ok(data.to_vec()),
-        2 => {
-            let bpp = bytes_per_pixel(p);
-            let row = row_length(p);
-            let mut out = data.to_vec();
-            for r in (0..out.len()).step_by(row.max(1)) {
-                let row_end = (r + row).min(out.len());
-                for i in (r + bpp..row_end).rev() {
-                    let prev = out.get(i - bpp).copied().unwrap_or(0);
-                    if let Some(cur) = out.get_mut(i) {
-                        *cur = cur.wrapping_sub(prev);
-                    }
-                }
-            }
-            Ok(out)
-        }
+        2 => tiff_rows(data, p, false),
         10..=15 => {
             // Always emit "Up", which is simple, effective and deterministic.
             let bpp = bytes_per_pixel(p);
@@ -399,5 +438,69 @@ mod tests {
         let r = unpredict(&[1, 0xAA, 0xAB, 1, 0xFF, 0x01], &p);
         assert!(r.complete, "{r:?}");
         assert_eq!(r.data, vec![0xAA, 0x55, 0xFF, 0x00]);
+    }
+
+    #[test]
+    fn the_tiff_predictor_adds_across_the_bytes_of_a_sixteen_bit_sample() {
+        // Samples 0x0100, 0x0101, 0x00FF stored as differences 0x0100, 0x0001, 0xFFFE. Adding
+        // the bytes independently would give 0x01 + 0x00 = 0x01 and 0xFF + 0x01 = 0x00 with no
+        // carry into the high byte, which is the bug this pins.
+        let p = PredictorParams {
+            predictor: 2,
+            colors: 1,
+            bpc: 16,
+            columns: 3,
+        };
+        let out = unpredict(&[0x01, 0x00, 0x00, 0x01, 0xFF, 0xFE], &p);
+        assert!(out.complete, "{:?}", out.note);
+        assert_eq!(out.data, vec![0x01, 0x00, 0x01, 0x01, 0x00, 0xFF]);
+    }
+
+    #[test]
+    fn the_tiff_predictor_round_trips_at_every_depth_and_component_count() {
+        for bpc in [1u8, 2, 4, 8, 16] {
+            for colors in [1u8, 3] {
+                for columns in [1u16, 5, 7, 16] {
+                    let p = PredictorParams {
+                        predictor: 2,
+                        colors,
+                        bpc,
+                        columns,
+                    };
+                    let row = row_length(&p);
+                    let plain: Vec<u8> = (0..row * 4).map(|i| (i * 37 + 11) as u8).collect();
+                    // Padding bits are not samples, so make them zero before comparing.
+                    let bits_used = usize::from(colors) * usize::from(columns) * usize::from(bpc);
+                    let mut plain = plain;
+                    for r in plain.chunks_mut(row) {
+                        for bit in bits_used..row * 8 {
+                            if let Some(b) = r.get_mut(bit / 8) {
+                                *b &= !(0x80 >> (bit % 8));
+                            }
+                        }
+                    }
+                    let predicted = predict(&plain, &p).expect("encodes");
+                    let back = unpredict(&predicted, &p);
+                    assert!(back.complete, "{:?}", back.note);
+                    assert_eq!(
+                        back.data, plain,
+                        "bpc {bpc}, colors {colors}, columns {columns}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_tiff_predictor_refuses_a_depth_the_specification_does_not_have() {
+        let p = PredictorParams {
+            predictor: 2,
+            colors: 1,
+            bpc: 3,
+            columns: 4,
+        };
+        let out = unpredict(&[1, 2, 3], &p);
+        assert!(!out.complete);
+        assert!(out.note.is_some_and(|n| n.contains("1, 2, 4, 8 or 16")));
     }
 }
