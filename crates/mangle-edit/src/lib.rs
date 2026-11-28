@@ -46,9 +46,9 @@ pub use edits::{
 };
 pub use embed::{EMBEDDED_OBJECTS, EmbedError, EmbeddedFont, embed_truetype};
 pub use export::{
-    ExportedPage, ExtractedImage, ImageFormat, ImageInput, OptimizePreset, OptimizeReport, PageFit,
-    create_pdf_from_images, encode_png, export_page_jpeg, export_page_png, extract_images,
-    optimize_document,
+    ExportedPage, ExtractedImage, ImageFormat, ImageInput, JpegInfo, OptimizePreset,
+    OptimizeReport, PageFit, create_pdf_from_images, encode_png, export_page_jpeg, export_page_png,
+    extract_images, jpeg_info, optimize_document,
 };
 pub use flatten::{
     FlattenError, FlattenFilter, FlattenOptions, FlattenReport, flatten_page, has_digital_signature,

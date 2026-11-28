@@ -239,6 +239,69 @@ pub fn extract_images(doc: &Document, page: &Page) -> Vec<ExtractedImage> {
     out
 }
 
+/// What a JPEG's own headers say, which is enough to embed it with the right colour space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JpegInfo {
+    pub width: usize,
+    pub height: usize,
+    /// 1 (grey), 3 (colour) or 4 (CMYK or YCCK).
+    pub components: usize,
+    /// The transform byte of an Adobe APP14 marker, if the file has one. For a four-component
+    /// file the marker's presence is what says the samples are stored inverted.
+    pub adobe_transform: Option<u8>,
+}
+
+/// Read a JPEG's frame header and Adobe marker without decoding anything.
+#[must_use]
+pub fn jpeg_info(bytes: &[u8]) -> Option<JpegInfo> {
+    if bytes.get(..2)? != [0xFF, 0xD8] {
+        return None;
+    }
+    let mut pos = 2;
+    let mut adobe = None;
+    let mut frame = None;
+    loop {
+        while *bytes.get(pos)? != 0xFF {
+            pos += 1;
+        }
+        while *bytes.get(pos)? == 0xFF {
+            pos += 1;
+        }
+        let marker = *bytes.get(pos)?;
+        pos += 1;
+        match marker {
+            // Stuffing, standalone markers and restarts carry no length.
+            0x00 | 0x01 | 0xD0..=0xD8 => continue,
+            // The scan or the end: everything a header can say has been said.
+            0xD9 | 0xDA => break,
+            _ => {}
+        }
+        let len = usize::from(u16::from_be_bytes([*bytes.get(pos)?, *bytes.get(pos + 1)?]));
+        let payload = bytes.get(pos + 2..pos + len)?;
+        match marker {
+            0xEE if payload.starts_with(b"Adobe") => adobe = payload.get(11).copied(),
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+                let h = u16::from_be_bytes([*payload.get(1)?, *payload.get(2)?]);
+                let w = u16::from_be_bytes([*payload.get(3)?, *payload.get(4)?]);
+                frame = Some((
+                    usize::from(w),
+                    usize::from(h),
+                    usize::from(*payload.get(5)?),
+                ));
+            }
+            _ => {}
+        }
+        pos += len;
+    }
+    let (width, height, components) = frame?;
+    Some(JpegInfo {
+        width,
+        height,
+        components,
+        adobe_transform: adobe,
+    })
+}
+
 /// Input image for [`create_pdf_from_images`] (`S10.3`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageInput {
@@ -297,11 +360,25 @@ pub fn create_pdf_from_images(images: &[ImageInput], fit: PageFit) -> Vec<u8> {
                 height,
                 bytes,
             } => {
+                // The file's own header is authoritative for what it holds. A grey or CMYK
+                // JPEG labelled `/DeviceRGB` is drawn wrong, and Adobe's CMYK files store
+                // their samples inverted, which `/Decode [1 0 ...]` undoes (as pdfTeX and
+                // img2pdf do). The bytes themselves are never touched.
+                let info = jpeg_info(bytes);
+                let (width, height) = info.map_or((*width, *height), |i| (i.width, i.height));
+                let (space, decode) = match info {
+                    Some(i) if i.components == 1 => ("DeviceGray", ""),
+                    Some(i) if i.components == 4 && i.adobe_transform.is_some() => {
+                        ("DeviceCMYK", " /Decode [1 0 1 0 1 0 1 0]")
+                    }
+                    Some(i) if i.components == 4 => ("DeviceCMYK", ""),
+                    _ => ("DeviceRGB", ""),
+                };
                 let num = offsets.len() as u32;
                 offsets.push(out.len());
                 let header = format!(
                     "{num} 0 obj\n<</Type /XObject /Subtype /Image /Width {width} /Height {height} \
-                     /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {}>>\nstream\n",
+                     /ColorSpace /{space} /BitsPerComponent 8{decode} /Filter /DCTDecode /Length {}>>\nstream\n",
                     bytes.len()
                 );
                 out.extend_from_slice(header.as_bytes());
@@ -593,7 +670,7 @@ mod tests {
 
     use super::{
         ExportedPage, ImageFormat, ImageInput, OptimizePreset, PageFit, create_pdf_from_images,
-        export_page_jpeg, export_page_png, extract_images, optimize_document,
+        export_page_jpeg, export_page_png, extract_images, jpeg_info, optimize_document,
     };
 
     /// A page's resources, as the viewer resolves them.
@@ -729,5 +806,107 @@ mod tests {
         let doc2 = Document::open(pdf, OpenOptions::default()).expect("opens 2");
         let rep2 = optimize_document(&doc2, OptimizePreset::Lossless).expect("optimizes 2");
         assert_eq!(rep1.bytes, rep2.bytes, "optimization is byte-deterministic");
+    }
+
+    /// A JPEG that is only headers: SOI, an optional Adobe marker, a frame header, a scan header.
+    fn header_only_jpeg(components: u8, adobe: Option<u8>) -> Vec<u8> {
+        let mut j = vec![0xFF, 0xD8];
+        if let Some(t) = adobe {
+            j.extend_from_slice(&[
+                0xFF, 0xEE, 0, 14, b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, t,
+            ]);
+        }
+        let len = 8 + 3 * u16::from(components);
+        j.extend_from_slice(&[
+            0xFF,
+            0xC0,
+            (len >> 8) as u8,
+            len as u8,
+            8,
+            0,
+            20,
+            0,
+            30,
+            components,
+        ]);
+        for c in 0..components {
+            j.extend_from_slice(&[c + 1, 0x11, 0]);
+        }
+        j.extend_from_slice(&[0xFF, 0xDA, 0, 2]);
+        j
+    }
+
+    fn embedded(jpeg: Vec<u8>) -> String {
+        let pdf = create_pdf_from_images(
+            &[ImageInput::Jpeg {
+                width: 1,
+                height: 1,
+                bytes: jpeg,
+            }],
+            PageFit::Original,
+        );
+        String::from_utf8_lossy(&pdf).into_owned()
+    }
+
+    #[test]
+    fn a_jpegs_header_says_its_size_components_and_adobe_marker() {
+        let info = jpeg_info(&header_only_jpeg(4, Some(2))).expect("a header");
+        assert_eq!((info.width, info.height, info.components), (30, 20, 4));
+        assert_eq!(info.adobe_transform, Some(2));
+        assert_eq!(
+            jpeg_info(&header_only_jpeg(3, None)).map(|i| i.adobe_transform),
+            Some(None)
+        );
+        assert!(jpeg_info(b"not a jpeg").is_none());
+        assert!(
+            jpeg_info(&[0xFF, 0xD8, 0xFF]).is_none(),
+            "a truncated header is refused, not panicked on"
+        );
+    }
+
+    #[test]
+    fn a_grey_jpeg_is_embedded_as_device_gray_with_the_size_its_header_gives() {
+        let pdf = embedded(header_only_jpeg(1, None));
+        assert!(
+            pdf.contains("/Width 30 /Height 20 /ColorSpace /DeviceGray"),
+            "{pdf}"
+        );
+        assert!(!pdf.contains("/Decode"));
+    }
+
+    #[test]
+    fn an_adobe_cmyk_jpeg_is_embedded_as_cmyk_with_the_inverting_decode_array() {
+        for transform in [0, 2] {
+            let pdf = embedded(header_only_jpeg(4, Some(transform)));
+            assert!(
+                pdf.contains(
+                    "/ColorSpace /DeviceCMYK /BitsPerComponent 8 /Decode [1 0 1 0 1 0 1 0]"
+                ),
+                "{pdf}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cmyk_jpeg_without_the_adobe_marker_is_cmyk_with_no_decode_and_a_colour_one_stays_rgb() {
+        let cmyk = embedded(header_only_jpeg(4, None));
+        assert!(
+            cmyk.contains("/ColorSpace /DeviceCMYK") && !cmyk.contains("/Decode"),
+            "{cmyk}"
+        );
+        let rgb = embedded(header_only_jpeg(3, None));
+        assert!(
+            rgb.contains("/ColorSpace /DeviceRGB") && !rgb.contains("/Decode"),
+            "{rgb}"
+        );
+    }
+
+    #[test]
+    fn a_jpeg_whose_header_cannot_be_read_keeps_the_callers_size_and_the_rgb_default() {
+        let pdf = embedded(vec![1, 2, 3, 4]);
+        assert!(
+            pdf.contains("/Width 1 /Height 1 /ColorSpace /DeviceRGB"),
+            "{pdf}"
+        );
     }
 }
